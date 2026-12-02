@@ -24,20 +24,16 @@ import org.jetbrains.annotations.VisibleForTesting
 private const val DID_CHANGE_CONFIGURATION = "workspace/didChangeConfiguration"
 
 /**
- * Keeps the `dart` configuration section that the Dart Analysis Server holds in sync with the Dart
- * checkboxes in Settings | Editor | Inlay Hints.
+ * Keeps the server's `dart` configuration in sync with the IDE's Dart line length and inlay hint settings.
+ * [DartLspWorkspaceConfiguration] builds the section returned by `workspace/configuration`.
  *
- * The server never reads the settings on its own, it pulls them with `workspace/configuration`:
- * once while it starts up, because the client advertises the `workspace.configuration` capability,
- * and once more for every `workspace/didChangeConfiguration` notification it gets. There is no
- * event to hang that notification on - `DeclarativeInlayHintsSettings` publishes nothing when the
- * user flips a checkbox - so the drift is noticed in
- * [DartLspInlayHintSupport.shouldAskServerForInlayHints], which runs before every inlay hint
- * request cycle.
+ * Code style listeners check for line length changes when settings are applied. Inlay hint settings
+ * do not publish change events, so [DartLspInlayHintSupport.shouldAskServerForInlayHints] checks
+ * for changes before each hint request cycle. When the section changes, `workspace/didChangeConfiguration`
+ * asks the server to pull it again. The bridge only sends that notification on supported SDKs.
  *
- * That is the only place it is noticed: while no Dart editor is open there is no such cycle, so a
- * change the user makes then reaches the server when the next Dart file is opened - which is early
- * enough, because until then there are no hints to get wrong.
+ * After sending a reply, the bridge records the exact section it sent and rechecks the line length
+ * so an Apply during the initial pull is not lost. Only changes to `inlayHints` refresh the hints.
  */
 @Service(Service.Level.PROJECT)
 class DartLspConfigurationSync(private val project: Project) {
@@ -63,7 +59,7 @@ class DartLspConfigurationSync(private val project: Project) {
         val bridgeServer = project.serviceIfCreated<DartBridgeLspServerManager>()?.bridgeServer
         if (bridgeServer != null) {
             if (!DartAnalysisServerService.getInstance(project).isLspConfigurationNotificationSupported) return
-            if (!state.beginPush(DartLspInlayHintsConfiguration.buildDartSection())) return
+            if (!state.beginPush(DartLspWorkspaceConfiguration.buildDartSection(project))) return
 
             // The settings stay empty: the server ignores them and pulls workspace/configuration.
             val sent = bridgeServer.forwardNotification(DID_CHANGE_CONFIGURATION, DidChangeConfigurationParams(JsonObject()))
@@ -76,29 +72,35 @@ class DartLspConfigurationSync(private val project: Project) {
             ?.filter { it.state == LspServerState.Running }
             .orEmpty()
         if (runningServers.isNotEmpty()) {
-            if (!state.beginPush(DartLspInlayHintsConfiguration.buildDartSection())) return
+            if (!state.beginPush(DartLspWorkspaceConfiguration.buildDartSection(project))) return
 
             for (server in runningServers) {
                 server.sendNotification {
                     it.workspaceService.didChangeConfiguration(DidChangeConfigurationParams(JsonObject()))
                 }
             }
-            return
         }
-
-        // There is no server while no LSP client is connected, and then there are no inlay hints to
-        // get wrong either, so the next request cycle can try again.
-        if (!DartAnalysisServerService.getInstance(project).isLspConfigurationNotificationSupported) return
-        if (!state.beginPush(DartLspInlayHintsConfiguration.buildDartSection())) return
-        state.pushFailed()
+        // With no connected server there is nothing to notify. Its initial pull will read the
+        // current settings, so do not query an SDK version that may not be initialized yet.
     }
 
     /**
-     * Remembers the section that the server has just read, and has the inlay hints computed again
-     * if it read them because the settings had changed.
+     * Records the section sent to the server, refreshes hints if `inlayHints` changed, and checks
+     * whether the line length changed while the reply was in flight.
      */
     fun configurationSentToServer(section: JsonObject) {
         if (state.configurationSentToServer(section)) refreshInlayHints()
+        // Apply may have happened after this section was built but before it was recorded.
+        // Recheck from the recorded baseline so that the first pull cannot swallow that change.
+        scheduleLineLengthReconciliation()
+    }
+
+    internal fun scheduleLineLengthReconciliation() {
+        ApplicationManager.getApplication().invokeLater({
+            if (state.hasLineLengthChanged(DartLspWorkspaceConfiguration.lineLength(project))) {
+                pushConfigurationIfChanged()
+            }
+        }, ModalityState.nonModal(), project.disposed)
     }
 
     /**
@@ -173,6 +175,12 @@ internal class DartLspConfigurationPushState {
         return true
     }
 
+    fun hasLineLengthChanged(current: Int?): Boolean = synchronized(lock) {
+        val sentSection = lastSentSection ?: return false
+        val last = sentSection.get(DartLspWorkspaceConfiguration.LINE_LENGTH_KEY)?.takeUnless { it.isJsonNull }?.asInt
+        last != current
+    }
+
     /** Takes back a [beginPush] whose notification never went out. */
     fun pushFailed() = synchronized(lock) {
         pendingSection = null
@@ -196,7 +204,8 @@ internal class DartLspConfigurationPushState {
         val previousSection = lastSentSection
         lastSentSection = section
         pendingSection = null
-        return previousSection != null && previousSection != section
+        val hintsKey = DartLspInlayHintsConfiguration.INLAY_HINTS_KEY
+        return previousSection != null && previousSection.get(hintsKey) != section.get(hintsKey)
     }
 
     /** Forgets what the server knew; the next server has to read the settings again. */

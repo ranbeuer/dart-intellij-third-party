@@ -95,8 +95,6 @@ import org.eclipse.lsp4j.TextDocumentClientCapabilities
 import org.eclipse.lsp4j.WorkspaceClientCapabilities
 import javax.swing.Icon
 
-private const val DART_CONFIGURATION_SECTION = "dart"
-
 /**
  * Configuration descriptor that defines how the JetBrains LSP client communicates with the Dart Bridge server.
  *
@@ -106,7 +104,16 @@ private const val DART_CONFIGURATION_SECTION = "dart"
  *    `startProcess = false` tells the platform that the server is already running internally, so it only needs to connect.
  * 3. The LSP feature customizations (e.g. enabling/disabling hover support dynamically based on settings).
  */
-class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor(project, "Dart (Bridge)") {
+class DartLspServerDescriptor private constructor(
+    project: Project,
+    private val usesBridge: Boolean,
+) : ProjectWideLspServerDescriptor(project, "Dart (Bridge)") {
+
+    constructor(project: Project) : this(project, usesBridge = false)
+
+    companion object {
+        internal fun forBridge(project: Project) = DartLspServerDescriptor(project, usesBridge = true)
+    }
 
     override val lsp4jServerClass: Class<out Lsp4jServer> = DartLanguageServer::class.java
 
@@ -140,10 +147,13 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
     override fun createInitializationOptions(): Any = mapOf("closingLabels" to true)
 
     override fun getWorkspaceConfiguration(item: ConfigurationItem): Any? {
-        if (item.section == DART_CONFIGURATION_SECTION) {
-            return DartLspInlayHintsConfiguration.buildDartSection().also { dartSection ->
-                DartLspConfigurationSync.getInstance(project).configurationSentToServer(dartSection)
+        if (item.section == DartLspWorkspaceConfiguration.SECTION) {
+            val section = DartLspWorkspaceConfiguration.buildDartSection(project)
+            // The bridge records its snapshot only after writing the LSP-over-legacy reply.
+            if (!usesBridge) {
+                DartLspConfigurationSync.getInstance(project).configurationSentToServer(section)
             }
+            return section
         }
         return super.getWorkspaceConfiguration(item)
     }
