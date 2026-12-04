@@ -3,6 +3,7 @@
 ### Added
 
 ### Changed
+- Go to Implementation uses JetBrains' upstream LSP navigation when experimental LSP features are enabled; disabling the flag preserves legacy implementation navigation. Gutter navigation and Method Hierarchy are unchanged (#40)
 
 ### Removed
 
