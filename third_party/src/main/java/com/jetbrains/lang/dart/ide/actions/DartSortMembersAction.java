@@ -14,7 +14,9 @@ import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.Messages;
+import com.intellij.openapi.util.Ref;
 import com.intellij.openapi.util.io.FileUtil;
+import com.intellij.psi.PsiDocumentManager;
 import com.intellij.openapi.vfs.ReadonlyStatusHandler;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiFile;
@@ -25,6 +27,7 @@ import org.dartlang.analysis.server.protocol.SourceEdit;
 import org.dartlang.analysis.server.protocol.SourceFileEdit;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -47,6 +50,11 @@ public class DartSortMembersAction extends AbstractDartFileProcessingAction {
   protected void runOverEditor(final @NotNull Project project, final @NotNull Editor editor, final @NotNull PsiFile psiFile) {
     final Document document = editor.getDocument();
     if (!ReadonlyStatusHandler.ensureDocumentWritable(project, document)) return;
+
+    if (DartLspSortMembers.isEnabled(project)) {
+      runOverEditorWithLsp(project, editor, psiFile.getVirtualFile(), document);
+      return;
+    }
 
     final String path = psiFile.getVirtualFile().getPath();
 
@@ -75,6 +83,77 @@ public class DartSortMembersAction extends AbstractDartFileProcessingAction {
       () -> CommandProcessor.getInstance().executeCommand(project, runnable, DartBundle.message("action.Dart.DartSortMembers.text"), null));
   }
 
+  private static void runOverEditorWithLsp(final @NotNull Project project,
+                                           final @NotNull Editor editor,
+                                           final @NotNull VirtualFile file,
+                                           final @NotNull Document document) {
+    PsiDocumentManager.getInstance(project).commitDocument(document);
+    final long stamp = document.getModificationStamp();
+    final Ref<DartLspSortMembers.Result> resultRef = Ref.create();
+
+    final boolean completed = ProgressManager.getInstance().runProcessWithProgressSynchronously(
+      () -> resultRef.set(DartLspSortMembers.computeEdit(project, file)),
+      DartBundle.message("action.Dart.DartSortMembers.progress.title"), true, project);
+    if (!completed) return;
+
+    final DartLspSortMembers.Result result = resultRef.get();
+    if (result instanceof DartLspSortMembers.Result.NoChange) {
+      showHintLater(editor, DartBundle.message("dart.sort.members.hint.already.good"), false);
+      return;
+    }
+    if (!(result instanceof DartLspSortMembers.Result.Edit edit) || document.getModificationStamp() != stamp) {
+      // Failed (e.g. parse errors), or the document changed while the server computed the edit (stale offsets).
+      showHintLater(editor, DartBundle.message("dart.sort.members.hint.failed"), true);
+      return;
+    }
+
+    CommandProcessor.getInstance().executeCommand(project, () -> {
+      edit.apply();
+      showHintLater(editor, DartBundle.message("dart.sort.members.hint.success"), false);
+    }, DartBundle.message("action.Dart.DartSortMembers.text"), null);
+  }
+
+  private static void runOverFilesWithLsp(final @NotNull Project project, final @NotNull List<VirtualFile> dartFiles) {
+    // Files not opened on the server are read from disk, so make sure the disk content is current.
+    final FileDocumentManager fileDocumentManager = FileDocumentManager.getInstance();
+    for (VirtualFile file : dartFiles) {
+      final Document document = fileDocumentManager.getCachedDocument(file);
+      if (document != null && fileDocumentManager.isDocumentUnsaved(document)) {
+        fileDocumentManager.saveDocument(document);
+      }
+    }
+
+    final List<DartLspSortMembers.Result.Edit> edits = new ArrayList<>();
+    final boolean ok = ProgressManager.getInstance().runProcessWithProgressSynchronously(() -> {
+      double fraction = 0.0;
+      for (final VirtualFile virtualFile : dartFiles) {
+        fraction += 1.0;
+        final ProgressIndicator indicator = ProgressManager.getInstance().getProgressIndicator();
+        if (indicator != null) {
+          indicator.checkCanceled();
+          indicator.setText2(FileUtil.toSystemDependentName(virtualFile.getPath()));
+          if (dartFiles.size() > 1) {
+            indicator.setIndeterminate(false);
+            indicator.setFraction(fraction / dartFiles.size());
+          }
+        }
+
+        // Files with parse errors or already sorted are skipped, as in the legacy path.
+        if (DartLspSortMembers.computeEdit(project, virtualFile) instanceof DartLspSortMembers.Result.Edit edit) {
+          edits.add(edit);
+        }
+      }
+    }, DartBundle.message("action.Dart.DartSortMembers.progress.title"), true, project);
+
+    if (ok && !edits.isEmpty()) {
+      CommandProcessor.getInstance().executeCommand(project, () -> {
+        for (DartLspSortMembers.Result.Edit edit : edits) {
+          edit.apply();
+        }
+      }, DartBundle.message("action.Dart.DartSortMembers.text"), null);
+    }
+  }
+
   @Override
   protected void runOverFiles(final @NotNull Project project, final @NotNull List<VirtualFile> dartFiles) {
     if (dartFiles.isEmpty()) {
@@ -86,6 +165,11 @@ public class DartSortMembersAction extends AbstractDartFileProcessingAction {
     if (Messages.showOkCancelDialog(project, DartBundle.message("dart.sort.members.files.dialog.question", dartFiles.size()),
                                     DartBundle.message("action.Dart.DartSortMembers.text"), CommonBundle.getYesButtonText(),
                                     CommonBundle.getNoButtonText(), null) != Messages.OK) {
+      return;
+    }
+
+    if (DartLspSortMembers.isEnabled(project)) {
+      runOverFilesWithLsp(project, dartFiles);
       return;
     }
 
