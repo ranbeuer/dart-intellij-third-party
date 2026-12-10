@@ -7,7 +7,8 @@ Dart IDE actions (Pub commands, Reformat with Dart Style, Sort Members, Create D
 ## Interface
 - `AbstractDartFileProcessingAction` - abstract `AnAction` (DumbAware) that runs over the current editor or over selected files/dirs once the Analysis Server is ready.
 - `DartStyleAction` - Reformat with Dart Style; when experimental LSP features are enabled, formats the host Dart file (or selection) and filtered `.dart` file/directory selections directly via `ReformatCodeProcessor` (routing through LSP formatting); formats via `DartAnalysisServerService.edit_format` in legacy mode.
-- `DartSortMembersAction` - Sort Members; applies `DartAnalysisServerService.edit_sortMembers` edits.
+- `DartSortMembersAction` - Sort Members; applies `DartAnalysisServerService.edit_sortMembers` edits, or, when `DartLspSortMembers.isEnabled(project)` (LSP code-actions gate and a running Dart LSP server), the LSP `source.sortMembers` edit.
+- `DartLspSortMembers` - Requests `source.sortMembers`, executes `dart.edit.sortMembers` itself and captures the server's `workspace/applyEdit` so the edit is applied in the action's command; distinguishes already sorted (no edit) from failure (error response, e.g. `-32008` parse errors).
 - `DartFixAction` - experimental stub (empty bodies), not registered in `plugin.xml`.
 - `DartPubActionBase` (Kotlin) - abstract `AnAction, DumbAware` base that runs a `pub` command for a `pubspec.yaml` in the console; uses private `DartPubActionsService` coroutine scope. Pub actions report action analytics; the pub console's "Rerun Pub Command" button reports with the explicit id `RERUN_ACTION_ID` (`Dart.pub.rerun`).
 - `DartPubGetAction`, `DartPubUpgradeAction`, `DartPubOutdatedAction`, `DartPubCacheRepairAction` - `pub get` / `upgrade` / `outdated` / `cache repair` (repair asks for confirmation).
