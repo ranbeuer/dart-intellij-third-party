@@ -315,6 +315,9 @@ open class LspCustomization {
    */
   open val codeLensCustomizer: LspCodeLensCustomizer = LspCodeLensSupport()
 
+  /** IJPL-255205 (189eef3b): remove after upstream sync includes downward markers. */
+  open val inheritanceMarkersCustomizer: LspInheritanceMarkersCustomizer = LspInheritanceMarkersDisabled
+
 
   /**
    * Customizes the LSP Rename functionality.

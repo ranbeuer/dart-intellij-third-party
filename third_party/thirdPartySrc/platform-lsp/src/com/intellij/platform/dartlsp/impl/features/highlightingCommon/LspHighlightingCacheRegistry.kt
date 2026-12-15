@@ -31,6 +31,7 @@ internal class LspHighlightingCacheRegistry(private val lspServer: LspServerImpl
   internal val documentColorCache = register(LspDocumentColorCache(lspServer))
   internal val foldingRangeCache = register(LspFoldingRangeCache(lspServer))
   internal val codeLensCache = register(LspCodeLensCache(lspServer))
+  internal val inheritanceMarkersCache = register(com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceMarkersCache(lspServer))
 
   private fun <T : LspHighlightingCache<*>> register(cache: T): T {
     allCaches.add(cache)

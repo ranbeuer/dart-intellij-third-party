@@ -14,6 +14,10 @@ import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
 import com.intellij.util.concurrency.annotations.RequiresReadLock
 import com.intellij.util.containers.MultiMap
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.ensureActive
 import org.eclipse.lsp4j.Range
 import java.util.Collections
 
@@ -25,13 +29,20 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
   private val fileToPendingEdits: MultiMap<VirtualFile, PendingEdit> = MultiMap()
   private val fileToPsiModCountWhenRequestSent: MutableMap<VirtualFile, Long> = Collections.synchronizedMap(mutableMapOf())
 
+  // IJPL-255205: opt-in marker lifecycle only; remove after upstream cache sync.
+  protected open val cancellablePull: Boolean = false
+  private val inFlight = mutableMapOf<VirtualFile, Job>()
+
   @RequiresReadLock
   abstract fun isSupportedForFile(file: VirtualFile): Boolean
 
   @RequiresBackgroundThread
   @RequiresReadLock
   internal fun getHighlightings(file: VirtualFile): List<LspCachedHighlighting<T>> {
-    if (!isSupportedForFile(file)) return emptyList()
+    if (!isSupportedForFile(file)) {
+      if (cancellablePull) fileClosed(file)
+      return emptyList()
+    }
 
     synchronized(this) {
       val highlightingsSnapshot = fileToCachedHighlightingsSnapshot[file]
@@ -59,8 +70,26 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
       val previousModCount = fileToPsiModCountWhenRequestSent.put(file, psiModCount)
       if (psiModCount == previousModCount) return@launch // the same request has been already sent
 
-      val infosFromServer = sendRequest(file) ?: return@launch
-      responseReceived(file, psiModCount, infosFromServer)
+      if (!cancellablePull) {
+        val infosFromServer = sendRequest(file) ?: return@launch
+        responseReceived(file, psiModCount, infosFromServer)
+        return@launch
+      }
+      val job = currentCoroutineContext().job
+      synchronized(this@LspHighlightingCache) {
+        inFlight.put(file, job)?.cancel()
+      }
+      try {
+        val infosFromServer = sendRequest(file) ?: return@launch
+        responseReceived(file, psiModCount, infosFromServer)
+      } finally {
+        synchronized(this@LspHighlightingCache) {
+          if (inFlight[file] === job) {
+            inFlight.remove(file)
+            fileToPsiModCountWhenRequestSent.remove(file)
+          }
+        }
+      }
     }
   }
 
@@ -70,6 +99,30 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
    * @param psiModCount `PsiModificationTracker.modificationCount` at the moment of sending the request to the server
    */
   private suspend fun responseReceived(file: VirtualFile, psiModCount: Long, infosFromServer: List<Pair<Range, T>>) {
+    if (cancellablePull) {
+      val job = currentCoroutineContext().job
+      // Keep range conversion and publication under the same read lock as the generation check.
+      val applied = readAction {
+        if (psiModCount != PsiModificationTracker.getInstance(project).modificationCount) {
+          scheduleHighlightingsUpdate(file)
+          return@readAction false
+        }
+
+        val document = FileDocumentManager.getInstance().getDocument(file) ?: return@readAction false
+        val highlightings = buildHighlightings(document, infosFromServer)
+        synchronized(this@LspHighlightingCache) {
+          job.ensureActive()
+          if (inFlight[file] !== job || !isSupportedForFile(file)) return@readAction false
+          applyServerHighlightings(file, psiModCount, highlightings)
+          true
+        }
+      }
+      if (!applied) return
+      job.ensureActive()
+      onResponseReceived(file)
+      return
+    }
+
     val highlightings = readAction {
       if (psiModCount != PsiModificationTracker.getInstance(project).modificationCount) {
         scheduleHighlightingsUpdate(file)
@@ -122,7 +175,16 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
     return applyPendingEdits(highlightings, edits)
   }
 
+  internal fun fileClosed(file: VirtualFile) = synchronized(this) {
+    inFlight.remove(file)?.cancel()
+    fileToCachedHighlightingsSnapshot.remove(file)
+    fileToPendingEdits.remove(file)
+    fileToPsiModCountWhenRequestSent.remove(file)
+  }
+
   override fun clearCache() = synchronized(this) {
+    inFlight.values.forEach { it.cancel() }
+    inFlight.clear()
     fileToCachedHighlightingsSnapshot.clear()
     fileToPendingEdits.clear()
     fileToPsiModCountWhenRequestSent.clear()

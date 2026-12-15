@@ -59,6 +59,9 @@ import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationDisa
 import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationSupport
 import com.intellij.platform.dartlsp.api.customization.LspGoToTypeDefinitionSupport
 import com.intellij.platform.dartlsp.api.customization.LspHoverSupport
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersCustomizer
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersDisabled
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
 import com.intellij.platform.dartlsp.api.customization.LspInlayHintCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspInlayHintDisabled
 import com.intellij.platform.dartlsp.api.customization.LspIntentionAction
@@ -198,6 +201,12 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
             } else {
                 LspGoToImplementationDisabled
             }
+        override val inheritanceMarkersCustomizer: LspInheritanceMarkersCustomizer
+            get() = if (DartConfigurable.isExperimentalLspFeaturesEnabled(project)) {
+                DartLspInheritanceMarkersSupport
+            } else {
+                LspInheritanceMarkersDisabled
+            }
         override val completionCustomizer: LspCompletionCustomizer
             get() = if (DartAnalysisServerService.isLspCompletionEnabled(project)) {
                 DartLspCompletionSupport
@@ -280,6 +289,15 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
         override val codeLensCustomizer = LspCodeLensDisabled
         override val renameCustomizer = LspRenameDisabled
     }
+}
+
+// Dart reports accessors as Property, operators as Method, and mixins as Class.
+private object DartLspInheritanceMarkersSupport : LspInheritanceMarkersSupport() {
+    override fun shouldAskServerForMarkers(file: VirtualFile): Boolean =
+        file.isInLocalFileSystem && file.extension.equals("dart", ignoreCase = true)
+
+    override fun isMethodLikeSymbol(kind: org.eclipse.lsp4j.SymbolKind): Boolean =
+        super.isMethodLikeSymbol(kind) || kind == org.eclipse.lsp4j.SymbolKind.Property
 }
 
 private object DartLspFormattingSupport : LspFormattingSupport() {

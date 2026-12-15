@@ -1,0 +1,269 @@
+/*
+ * Copyright 2026 The Chromium Authors. All rights reserved.
+ * Use of this source code is governed by a BSD-style license that can be
+ * found in the LICENSE file.
+ */
+package com.jetbrains.lang.dart.lsp
+
+import com.intellij.codeInsight.daemon.LineMarkerInfo
+import com.intellij.codeInsight.daemon.LineMarkerProviders
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.util.registry.Registry
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.platform.dartlsp.api.Lsp4jServer
+import com.intellij.platform.dartlsp.api.LspCommunicationChannel
+import com.intellij.platform.dartlsp.api.LspServerDescriptor
+import com.intellij.platform.dartlsp.api.LspServerManager
+import com.intellij.platform.dartlsp.impl.LspServerImpl
+import com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider
+import com.intellij.psi.PsiElement
+import com.intellij.psi.util.PsiTreeUtil
+import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.testFramework.builders.ModuleFixtureBuilder
+import com.intellij.testFramework.fixtures.CodeInsightFixtureTestCase
+import com.intellij.testFramework.fixtures.impl.CodeInsightTestFixtureImpl
+import com.jetbrains.lang.dart.ide.marker.DartServerImplementationsMarkerProvider
+import com.jetbrains.lang.dart.ide.marker.DartServerOverrideMarkerProvider
+import com.jetbrains.lang.dart.psi.DartComponentName
+import com.jetbrains.lang.dart.sdk.DartConfigurable
+import com.jetbrains.lang.dart.util.DartTestUtils
+import org.eclipse.lsp4j.*
+import org.eclipse.lsp4j.jsonrpc.Launcher
+import org.eclipse.lsp4j.jsonrpc.messages.Either
+import org.eclipse.lsp4j.services.LanguageClient
+import org.eclipse.lsp4j.services.TextDocumentService
+import org.eclipse.lsp4j.services.WorkspaceService
+import java.net.ServerSocket
+import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() {
+    private var previousExperimental = false
+
+    override fun setUp() {
+        super.setUp()
+        DartTestUtils.configureDartSdk(myModule, myFixture.testRootDisposable, true)
+        (myFixture as CodeInsightTestFixtureImpl).canChangeDocumentDuringHighlighting(true)
+        previousExperimental = DartConfigurable.isExperimentalLspFeaturesEnabled(project)
+        DartConfigurable.setExperimentalLspFeaturesEnabled(project, true)
+    }
+
+    override fun tearDown() {
+        try {
+            DartConfigurable.setExperimentalLspFeaturesEnabled(project, previousExperimental)
+        } finally {
+            super.tearDown()
+        }
+    }
+
+    fun testClassAndLegacyRouting() {
+        val (target, text) = configure("class Base {}", "class Concrete extends Base {}")
+        val marker = awaitMarker(6, "Base")
+        assertNull("Only LSP owns the downward marker", legacyAt(6))
+        navigate(marker, target, text.indexOf("Concrete"))
+
+        DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
+        assertEmpty(collectMarkers())
+        PlatformTestUtil.waitWithEventsDispatching("Legacy downward marker", { legacyAt(6) != null }, 10)
+    }
+
+    fun testMethodAndUpwardMarker() {
+        val (target, text) = configure(
+            "abstract class Base { void method(); }",
+            "class Concrete extends Base { void method() {} }",
+        )
+        val sourceOffset = myFixture.file.text.indexOf("method")
+        val targetOffset = text.indexOf("method")
+        val marker = awaitMarker(sourceOffset, "method")
+        assertNull(legacyAt(sourceOffset))
+        navigate(marker, target, targetOffset)
+        // The separate upward gutter remains legacy, even while downward markers use LSP.
+        PlatformTestUtil.waitWithEventsDispatching("Legacy upward marker", {
+            ReadAction.compute<Boolean, RuntimeException> {
+                val targetPsi = myFixture.psiManager.findFile(target)!!
+                val name = PsiTreeUtil.getParentOfType(targetPsi.findElementAt(targetOffset), DartComponentName::class.java)!!
+                DartServerOverrideMarkerProvider().getLineMarkerInfo(name) != null
+            }
+        }, 10)
+    }
+
+    fun testOverBudgetPublishesNoMarkersAndDoesNotRestoreLegacy() {
+        val cap = Registry.get("dart.lsp.inheritance.markers.max.symbols")
+        assertEquals(200, cap.asInteger())
+        cap.setValue(2, myFixture.testRootDisposable)
+        configure("class Base {}\nclass Unrelated {}\n", "class Concrete extends Base {}")
+        awaitMarker(6, "Base") // Exactly two eligible symbols: the marker is still allowed.
+        cap.setValue(1, myFixture.testRootDisposable)
+        WriteCommandAction.runWriteCommandAction(project) {
+            val document = myFixture.editor.document
+            document.insertString(document.textLength, "\n")
+        }
+        PlatformTestUtil.waitWithEventsDispatching("Over-cap snapshot replaces the existing marker", {
+            collectMarkers().isEmpty()
+        }, 10)
+        assertNull("The upstream cap must not enable legacy fallback", legacyAt(6))
+    }
+
+    fun testDocumentSymbolDisabledKeepsOnlyLegacyMarker() = withEndpoint(symbols = false) { requests ->
+        assertNotNull("LSP without discovery must not suppress legacy", legacyAt(6))
+        assertEmpty(collectMarkers())
+        assertEquals(0, requests.get())
+    }
+
+    fun testValidEmptySubtypeResponseKeepsLegacySuppressed() = withEndpoint(symbols = true) { requests ->
+        PlatformTestUtil.waitWithEventsDispatching("Subtype request received", {
+            collectMarkers()
+            requests.get() != 0
+        }, 10)
+        assertEquals(1, requests.get())
+        assertEmpty(collectMarkers())
+        assertNull("An empty LSP result does not restore the legacy marker", legacyAt(6))
+        assertNotNull("Without implementation capability the member stays legacy",
+            legacyAt(myFixture.file.text.indexOf("method")))
+    }
+
+    /** Stand-in for the protocol endpoint, leaving both registered marker providers unmodified. */
+    private fun withEndpoint(symbols: Boolean, check: (AtomicInteger) -> Unit) {
+        DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
+        configure("class Base { void method() {} }", "class Concrete extends Base { void method() {} }")
+        val memberOffset = myFixture.file.text.indexOf("method")
+        PlatformTestUtil.waitWithEventsDispatching("Legacy class and member markers available before switching servers", {
+            legacyAt(6) != null && legacyAt(memberOffset) != null
+        }, 10)
+        project.getService(DartBridgeLspServerManager::class.java).stopBridgeServer()
+        val manager = LspServerManager.getInstance(project)
+        val provider = DartLspServerSupportProvider::class.java
+        PlatformTestUtil.waitWithEventsDispatching("Original bridge stopped", { manager.getServersForProvider(provider).isEmpty() }, 10)
+        DartConfigurable.setExperimentalLspFeaturesEnabled(project, true)
+        val source = myFixture.file.virtualFile
+        val requests = AtomicInteger()
+        val executor = Executors.newCachedThreadPool()
+        try {
+            ServerSocket(0).use { listener ->
+                val accepted = executor.submit(Callable { listener.accept() })
+                manager.ensureServerStarted(provider, object : LspServerDescriptor(project, "Marker test") {
+                    override val lspCustomization = DartLspServerDescriptor(project).lspCustomization
+                    override val lspCommunicationChannel = LspCommunicationChannel.Socket(listener.localPort, startProcess = false)
+                    override fun isSupportedFile(file: VirtualFile) = file == source
+                    override fun getFileUri(file: VirtualFile) = file.url
+                    override fun findFileByUri(fileUri: String) = source.takeIf { fileUri == source.url }
+                })
+                PlatformTestUtil.waitWithEventsDispatching("Marker test socket connected", { accepted.isDone }, 10)
+                accepted.get().use { socket ->
+                    val nameRange = Range(Position(0, 6), Position(0, 10))
+                    val declaration = Range(Position(0, 0), Position(0, myFixture.file.textLength))
+                    val endpoint = object : Lsp4jServer, TextDocumentService, WorkspaceService {
+                        override fun initialize(params: InitializeParams) = CompletableFuture.completedFuture(InitializeResult(ServerCapabilities().apply {
+                            setDocumentSymbolProvider(symbols)
+                            setTypeHierarchyProvider(true)
+                        }))
+                        override fun documentSymbol(params: DocumentSymbolParams) = CompletableFuture.completedFuture(
+                            listOf(Either.forRight<SymbolInformation, DocumentSymbol>(DocumentSymbol("Base", SymbolKind.Class, declaration, nameRange))))
+                        override fun prepareTypeHierarchy(params: TypeHierarchyPrepareParams) = CompletableFuture.completedFuture(
+                            listOf(TypeHierarchyItem("Base", SymbolKind.Class, source.url, declaration, nameRange)))
+                        override fun typeHierarchySubtypes(params: TypeHierarchySubtypesParams): CompletableFuture<List<TypeHierarchyItem>> {
+                            requests.incrementAndGet()
+                            return CompletableFuture.completedFuture(emptyList())
+                        }
+                        override fun shutdown() = CompletableFuture.completedFuture<Any>(null)
+                        override fun exit() {}
+                        override fun getTextDocumentService() = this
+                        override fun getWorkspaceService() = this
+                        override fun didOpen(params: DidOpenTextDocumentParams) {}
+                        override fun didChange(params: DidChangeTextDocumentParams) {}
+                        override fun didClose(params: DidCloseTextDocumentParams) {}
+                        override fun didSave(params: DidSaveTextDocumentParams) {}
+                        override fun didChangeConfiguration(params: DidChangeConfigurationParams) {}
+                        override fun didChangeWatchedFiles(params: DidChangeWatchedFilesParams) {}
+                    }
+                    val launcher = Launcher.Builder<LanguageClient>().setLocalService(endpoint).setRemoteInterface(LanguageClient::class.java)
+                        .setInput(socket.getInputStream()).setOutput(socket.getOutputStream()).setExecutorService(executor).create()
+                    launcher.startListening()
+                    try {
+                        awaitOpen(source)
+                        check(requests)
+                    } finally {
+                        manager.stopServers(provider)
+                        PlatformTestUtil.waitWithEventsDispatching("Test server stopped", { manager.getServersForProvider(provider).isEmpty() }, 10)
+                    }
+                }
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    fun testGetter() = checkDestination("value", "abstract class Base { int get value; }",
+        "class Concrete extends Base { int get value => 0; }", "value")
+
+    fun testSetter() = checkDestination("value", "abstract class Base { set value(int n); }",
+        "class Concrete extends Base { set value(int n) {} }", "value")
+
+    fun testOperator() = checkDestination("+", "abstract class Base { Base operator +(Base other); }",
+        "class Concrete extends Base { Base operator +(Base other) => this; }", "+")
+
+    fun testMixin() = checkDestination("Feature", "mixin Feature {}", "class Concrete with Feature {}", "Concrete")
+
+    private fun checkDestination(anchor: String, source: String, concrete: String, destination: String) {
+        val (target, text) = configure(source, concrete)
+        navigate(awaitMarker(source.indexOf(anchor), anchor), target, text.indexOf(destination))
+    }
+
+    private fun configure(source: String, concrete: String): Pair<VirtualFile, String> {
+        val text = "import 'source.dart';\n$concrete\n"
+        val target = myFixture.addFileToProject("target.dart", text).virtualFile
+        myFixture.configureByText("source.dart", source)
+        myFixture.doHighlighting()
+        project.getService(DartBridgeLspServerManager::class.java).startBridgeServer()
+        awaitOpen(myFixture.file.virtualFile)
+        return target to text
+    }
+
+    private fun awaitOpen(file: VirtualFile) {
+        PlatformTestUtil.waitWithEventsDispatching("Bridge opened source", {
+            LspServerManager.getInstance(project).getServersForProvider(DartLspServerSupportProvider::class.java)
+                .any { it is LspServerImpl && it.isFileOpened(file) }
+        }, 10)
+    }
+
+    private fun legacyAt(offset: Int): LineMarkerInfo<*>? = ReadAction.compute<LineMarkerInfo<*>?, RuntimeException> {
+        val name = PsiTreeUtil.getParentOfType(myFixture.file.findElementAt(offset), DartComponentName::class.java)!!
+        DartServerImplementationsMarkerProvider().getLineMarkerInfo(name)
+    }
+
+    private fun collectMarkers(): List<LineMarkerInfo<*>> {
+        val provider = LineMarkerProviders.getInstance().allForLanguageOrAny(myFixture.file.language)
+            .filterIsInstance<LspInheritanceLineMarkerProvider>().single()
+        return ApplicationManager.getApplication().executeOnPooledThread(Callable {
+            ReadAction.compute<List<LineMarkerInfo<*>>, RuntimeException> {
+                val result = mutableListOf<LineMarkerInfo<*>>()
+                provider.collectSlowLineMarkers(PsiTreeUtil.collectElements(myFixture.file) { true }.toList(), result)
+                result
+            }
+        }).get()
+    }
+
+    private fun awaitMarker(offset: Int, anchor: String): LineMarkerInfo<*> {
+        var markers = emptyList<LineMarkerInfo<*>>()
+        PlatformTestUtil.waitWithEventsDispatching("LSP downward marker for $anchor at $offset", {
+            markers = collectMarkers().filter { it.startOffset == offset }
+            markers.isNotEmpty()
+        }, 10)
+        return markers.single().also { assertEquals(offset + anchor.length, it.endOffset) }
+    }
+
+    private fun navigate(marker: LineMarkerInfo<*>, target: VirtualFile, offset: Int) {
+        @Suppress("UNCHECKED_CAST")
+        marker as LineMarkerInfo<PsiElement>
+        marker.navigationHandler!!.navigate(null, marker.element)
+        PlatformTestUtil.waitWithEventsDispatching("Exact gutter destination", {
+            val editors = FileEditorManager.getInstance(project)
+            editors.selectedFiles.contains(target) && editors.selectedTextEditor?.caretModel?.offset == offset
+        }, 10)
+    }
+}
