@@ -18,6 +18,7 @@ import com.intellij.openapi.roots.ProjectFileIndex;
 import com.intellij.openapi.roots.ProjectRootManager;
 import com.intellij.openapi.util.NlsContexts;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.openapi.wm.IdeFocusManager;
 import com.intellij.psi.PsiDocumentManager;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.search.FileTypeIndex;
@@ -122,13 +123,16 @@ public abstract class AbstractDartFileProcessingAction extends AnAction implemen
   }
 
   public static void showHintLater(final @NotNull Editor editor, final @NotNull @NlsContexts.HintText String text, final boolean error) {
-    ApplicationManager.getApplication().invokeLater(() -> {
+    // Wait for focus to settle: when the action ran under a modal progress dialog (e.g. Sort Members over LSP),
+    // focus returns to the editor only after the dialog closes, and a hint shown before that is hidden at once.
+    ApplicationManager.getApplication().invokeLater(() -> IdeFocusManager.getGlobalInstance().doWhenFocusSettlesDown(() -> {
+      if (editor.isDisposed() || !editor.getComponent().isShowing()) return;
       final JComponent component = error ? HintUtil.createErrorLabel(text) : HintUtil.createInformationLabel(text);
       final LightweightHint hint = new LightweightHint(component);
       HintManagerImpl.getInstanceImpl().showEditorHint(hint, editor, HintManager.UNDER, HintManager.HIDE_BY_ANY_KEY |
                                                                                         HintManager.HIDE_BY_TEXT_CHANGE |
                                                                                         HintManager.HIDE_BY_SCROLLING, 0, false);
-    }, ModalityState.nonModal(), o -> editor.isDisposed() || !editor.getComponent().isShowing());
+    }, ModalityState.nonModal()), ModalityState.nonModal(), o -> editor.isDisposed() || !editor.getComponent().isShowing());
   }
 
   protected static @NotNull List<VirtualFile> getApplicableVirtualFiles(final @NotNull Project project,
