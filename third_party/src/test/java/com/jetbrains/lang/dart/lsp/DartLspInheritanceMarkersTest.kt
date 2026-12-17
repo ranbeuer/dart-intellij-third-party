@@ -127,8 +127,53 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
             legacyAt(myFixture.file.text.indexOf("method")))
     }
 
+    fun testWriteDoesNotRestartPendingDocumentSymbols() {
+        val pending = PendingRequest()
+        withEndpoint(symbols = true, pendingSymbols = pending) { subtypes ->
+            completeAfterWrite(pending)
+            PlatformTestUtil.waitWithEventsDispatching("Subtype request after symbol response", { subtypes.get() != 0 }, 10)
+            assertEquals("Write should not restart the symbol request", 1, pending.calls.get())
+        }
+    }
+
+    fun testWriteDoesNotRestartPendingImplementation() {
+        val pending = PendingRequest()
+        withEndpoint(symbols = true, pendingImplementation = pending) {
+            completeAfterWrite(pending)
+            awaitMarker(myFixture.file.text.indexOf("method"), "method")
+            assertEquals("Write should not restart the implementation request", 1, pending.calls.get())
+        }
+    }
+
+    private fun completeAfterWrite(pending: PendingRequest) {
+        PlatformTestUtil.waitWithEventsDispatching("Marker request in flight", {
+            collectMarkers()
+            pending.calls.get() != 0
+        }, 10)
+        // No document edit: a write action alone must not restart the in-flight RPC.
+        ApplicationManager.getApplication().runWriteAction(Runnable {})
+        pending.complete()
+    }
+
+    private class PendingRequest {
+        val calls = AtomicInteger()
+        private val gate = CompletableFuture<Unit>()
+
+        fun <T> reply(result: T): CompletableFuture<T> {
+            calls.incrementAndGet()
+            return gate.thenApply { result }
+        }
+
+        fun complete() { gate.complete(Unit) }
+    }
+
     /** Stand-in for the protocol endpoint, leaving both registered marker providers unmodified. */
-    private fun withEndpoint(symbols: Boolean, check: (AtomicInteger) -> Unit) {
+    private fun withEndpoint(
+        symbols: Boolean,
+        pendingSymbols: PendingRequest? = null,
+        pendingImplementation: PendingRequest? = null,
+        check: (AtomicInteger) -> Unit,
+    ) {
         DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
         configure("class Base { void method() {} }", "class Concrete extends Base { void method() {} }")
         val memberOffset = myFixture.file.text.indexOf("method")
@@ -157,13 +202,25 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
                 accepted.get().use { socket ->
                     val nameRange = Range(Position(0, 6), Position(0, 10))
                     val declaration = Range(Position(0, 0), Position(0, myFixture.file.textLength))
+                    val memberRange = Range(Position(0, memberOffset), Position(0, memberOffset + "method".length))
                     val endpoint = object : Lsp4jServer, TextDocumentService, WorkspaceService {
                         override fun initialize(params: InitializeParams) = CompletableFuture.completedFuture(InitializeResult(ServerCapabilities().apply {
                             setDocumentSymbolProvider(symbols)
                             setTypeHierarchyProvider(true)
+                            setImplementationProvider(pendingImplementation != null)
                         }))
-                        override fun documentSymbol(params: DocumentSymbolParams) = CompletableFuture.completedFuture(
-                            listOf(Either.forRight<SymbolInformation, DocumentSymbol>(DocumentSymbol("Base", SymbolKind.Class, declaration, nameRange))))
+                        override fun documentSymbol(params: DocumentSymbolParams): CompletableFuture<List<Either<SymbolInformation, DocumentSymbol>>> {
+                            val root = if (pendingImplementation == null) DocumentSymbol("Base", SymbolKind.Class, declaration, nameRange)
+                            else DocumentSymbol("Base", SymbolKind.Interface, declaration, nameRange).apply {
+                                children = listOf(DocumentSymbol("method", SymbolKind.Method, memberRange, memberRange))
+                            }
+                            val result = listOf(Either.forRight<SymbolInformation, DocumentSymbol>(root))
+                            return pendingSymbols?.reply(result) ?: CompletableFuture.completedFuture(result)
+                        }
+                        override fun implementation(params: ImplementationParams): CompletableFuture<Either<List<Location>, List<LocationLink>>> {
+                            val result = Either.forLeft<List<Location>, List<LocationLink>>(listOf(Location(source.url, nameRange)))
+                            return checkNotNull(pendingImplementation).reply(result)
+                        }
                         override fun prepareTypeHierarchy(params: TypeHierarchyPrepareParams) = CompletableFuture.completedFuture(
                             listOf(TypeHierarchyItem("Base", SymbolKind.Class, source.url, declaration, nameRange)))
                         override fun typeHierarchySubtypes(params: TypeHierarchySubtypesParams): CompletableFuture<List<TypeHierarchyItem>> {

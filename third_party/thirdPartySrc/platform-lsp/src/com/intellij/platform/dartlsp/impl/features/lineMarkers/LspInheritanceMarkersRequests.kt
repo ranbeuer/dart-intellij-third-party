@@ -4,18 +4,39 @@ package com.intellij.platform.dartlsp.impl.features.lineMarkers
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.platform.dartlsp.api.LspServer.Companion.DEFAULT_REQUEST_TIMEOUT_MS
 import com.intellij.platform.dartlsp.impl.LspServerImpl
+import com.intellij.platform.dartlsp.impl.mapLocationLink
+import com.intellij.platform.dartlsp.impl.util.toLocationLink
 import com.intellij.platform.dartlsp.util.getOffsetInDocument
+import kotlinx.coroutines.withTimeoutOrNull
+import org.eclipse.lsp4j.ImplementationParams
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.TypeHierarchyPrepareParams
 import org.eclipse.lsp4j.TypeHierarchySubtypesParams
+import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
 
-// IJPL-255205 (189eef3b): existing executor owns implementation normalization and host mapping.
-internal suspend fun LspServerImpl.requestImplementationTargets(file: VirtualFile, position: Position): List<Location>? = readAction {
-  val document = FileDocumentManager.getInstance().getDocument(file) ?: return@readAction null
-  val offset = getOffsetInDocument(document, position) ?: return@readAction null
-  requestExecutor.getImplementations(file, offset).map { Location(it.targetUri, it.targetSelectionRange ?: it.targetRange) }
+// IJPL-255205 (189eef3b): keep the marker RPC outside the read action, unlike action-based navigation.
+internal suspend fun LspServerImpl.requestImplementationTargets(file: VirtualFile, position: Position): List<Location>? {
+  val params = readAction {
+    val document = FileDocumentManager.getInstance().getDocument(file) ?: return@readAction null
+    val offset = getOffsetInDocument(document, position) ?: return@readAction null
+    documentMapping.withDocumentAtFileOffset(file, offset) { lspDocument, mappedPosition ->
+      ImplementationParams(lspDocument.id, mappedPosition)
+    }
+  } ?: return null
+  val response = try {
+    withTimeoutOrNull(DEFAULT_REQUEST_TIMEOUT_MS.toLong()) { sendRequest { it.textDocumentService.implementation(params) } }
+  }
+  catch (e: ResponseErrorException) {
+    logWarn("Error response from server: $e")
+    return null
+  } ?: return null
+  return response.map({ locations -> locations.map { it.toLocationLink() } }, { it }).map { link ->
+    val mapped = documentMapping.findDocumentByUrl(link.targetUri)?.mapLocationLink(link) ?: link
+    Location(mapped.targetUri, mapped.targetSelectionRange ?: mapped.targetRange)
+  }.distinct()
 }
 
 internal suspend fun LspServerImpl.requestSubtypeTargets(file: VirtualFile, position: Position): List<Location>? {

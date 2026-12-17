@@ -2064,13 +2064,20 @@ def apply_inheritance_markers_backport(base_dir):
             raise RuntimeError(f"IJPL-255205 markers: unexpected anchor in {relative}")
         write(relative, content.replace(old, new))
 
+    # Accept exactly the prior generated files when upgrading from the synchronous marker pulls.
+    import hashlib
+    previous_marker_hashes = {
+        "impl/features/lineMarkers/LspInheritanceMarkersRequests.kt": "ef4890b9d3e5a8abccdaa83c7550c5e1903cba07b7d95d37965a044ffae8f548",
+        "impl/features/lineMarkers/LspInheritanceMarkersCache.kt": "d0be6b8d3fa2216c625a445fddad503e17d533f8c065308effff8289adffb705",
+    }
     # Reject unfamiliar generated files before writing any of the marker sources.
     for relative, body in INHERITANCE_SOURCES.items():
         path = os.path.join(platform, source + relative)
         if os.path.exists(path):
             with open(path, "rb") as f:
-                if f.read() != body.encode("utf-8"):
-                    raise RuntimeError(f"IJPL-255205: unexpected contents in {relative}; review step #19 before refreshing")
+                existing = f.read()
+            if existing != body.encode("utf-8") and hashlib.sha256(existing).hexdigest() != previous_marker_hashes.get(relative):
+                raise RuntimeError(f"IJPL-255205: unexpected contents in {relative}; review step #19 before refreshing")
     for relative, body in INHERITANCE_SOURCES.items():
         write(source + relative, body)
     patch(source + "api/customization/LspCustomization.kt",
@@ -2210,18 +2217,39 @@ package com.intellij.platform.dartlsp.impl.features.lineMarkers
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.platform.dartlsp.api.LspServer.Companion.DEFAULT_REQUEST_TIMEOUT_MS
 import com.intellij.platform.dartlsp.impl.LspServerImpl
+import com.intellij.platform.dartlsp.impl.mapLocationLink
+import com.intellij.platform.dartlsp.impl.util.toLocationLink
 import com.intellij.platform.dartlsp.util.getOffsetInDocument
+import kotlinx.coroutines.withTimeoutOrNull
+import org.eclipse.lsp4j.ImplementationParams
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.TypeHierarchyPrepareParams
 import org.eclipse.lsp4j.TypeHierarchySubtypesParams
+import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
 
-// IJPL-255205 (189eef3b): existing executor owns implementation normalization and host mapping.
-internal suspend fun LspServerImpl.requestImplementationTargets(file: VirtualFile, position: Position): List<Location>? = readAction {
-  val document = FileDocumentManager.getInstance().getDocument(file) ?: return@readAction null
-  val offset = getOffsetInDocument(document, position) ?: return@readAction null
-  requestExecutor.getImplementations(file, offset).map { Location(it.targetUri, it.targetSelectionRange ?: it.targetRange) }
+// IJPL-255205 (189eef3b): keep the marker RPC outside the read action, unlike action-based navigation.
+internal suspend fun LspServerImpl.requestImplementationTargets(file: VirtualFile, position: Position): List<Location>? {
+  val params = readAction {
+    val document = FileDocumentManager.getInstance().getDocument(file) ?: return@readAction null
+    val offset = getOffsetInDocument(document, position) ?: return@readAction null
+    documentMapping.withDocumentAtFileOffset(file, offset) { lspDocument, mappedPosition ->
+      ImplementationParams(lspDocument.id, mappedPosition)
+    }
+  } ?: return null
+  val response = try {
+    withTimeoutOrNull(DEFAULT_REQUEST_TIMEOUT_MS.toLong()) { sendRequest { it.textDocumentService.implementation(params) } }
+  }
+  catch (e: ResponseErrorException) {
+    logWarn("Error response from server: $e")
+    return null
+  } ?: return null
+  return response.map({ locations -> locations.map { it.toLocationLink() } }, { it }).map { link ->
+    val mapped = documentMapping.findDocumentByUrl(link.targetUri)?.mapLocationLink(link) ?: link
+    Location(mapped.targetUri, mapped.targetSelectionRange ?: mapped.targetRange)
+  }.distinct()
 }
 
 internal suspend fun LspServerImpl.requestSubtypeTargets(file: VirtualFile, position: Position): List<Location>? {
@@ -2256,6 +2284,7 @@ package com.intellij.platform.dartlsp.impl.features.lineMarkers
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.progress.blockingContext
 import com.intellij.openapi.util.registry.Registry
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.dartlsp.api.customization.*
@@ -2263,12 +2292,14 @@ import com.intellij.platform.dartlsp.impl.LspServerImpl
 import com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspHighlightingCache
 import com.intellij.psi.PsiManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.Range
@@ -2304,7 +2335,10 @@ internal class LspInheritanceMarkersCache(private val server: LspServerImpl) : L
     delay(Registry.intValue("dart.lsp.inheritance.markers.quiescence.ms", 1000).toLong())
     if (!readAction { isSupportedForFile(file) }) return null
     val customizer = server.descriptor.lspCustomization.inheritanceMarkersCustomizer as? LspInheritanceMarkersSupport ?: return null
-    val roots = readAction { server.requestExecutor.getDocumentSymbolsCaching(file) } ?: return null
+    // Reuse the shared synchronous cache without holding a read lock or blocking a Default worker.
+    val roots = withContext(Dispatchers.IO) {
+      blockingContext { server.requestExecutor.getDocumentSymbolsCaching(file) }
+    } ?: return null
     val all = flatten(roots)
     val methods = if (implementationAllowed(file)) all.filter {
       it.parent?.kind == SymbolKind.Interface && customizer.isMethodLikeSymbol(it.symbol.kind)

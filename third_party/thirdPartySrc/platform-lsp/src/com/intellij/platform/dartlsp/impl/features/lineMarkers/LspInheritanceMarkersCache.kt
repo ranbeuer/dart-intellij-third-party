@@ -4,6 +4,7 @@ package com.intellij.platform.dartlsp.impl.features.lineMarkers
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.progress.blockingContext
 import com.intellij.openapi.util.registry.Registry
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.dartlsp.api.customization.*
@@ -11,12 +12,14 @@ import com.intellij.platform.dartlsp.impl.LspServerImpl
 import com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspHighlightingCache
 import com.intellij.psi.PsiManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.Range
@@ -52,7 +55,10 @@ internal class LspInheritanceMarkersCache(private val server: LspServerImpl) : L
     delay(Registry.intValue("dart.lsp.inheritance.markers.quiescence.ms", 1000).toLong())
     if (!readAction { isSupportedForFile(file) }) return null
     val customizer = server.descriptor.lspCustomization.inheritanceMarkersCustomizer as? LspInheritanceMarkersSupport ?: return null
-    val roots = readAction { server.requestExecutor.getDocumentSymbolsCaching(file) } ?: return null
+    // Reuse the shared synchronous cache without holding a read lock or blocking a Default worker.
+    val roots = withContext(Dispatchers.IO) {
+      blockingContext { server.requestExecutor.getDocumentSymbolsCaching(file) }
+    } ?: return null
     val all = flatten(roots)
     val methods = if (implementationAllowed(file)) all.filter {
       it.parent?.kind == SymbolKind.Interface && customizer.isMethodLikeSymbol(it.symbol.kind)
