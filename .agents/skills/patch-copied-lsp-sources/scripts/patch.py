@@ -2074,9 +2074,11 @@ def apply_inheritance_markers_backport(base_dir):
     for relative, body in INHERITANCE_SOURCES.items():
         path = os.path.join(platform, source + relative)
         if os.path.exists(path):
-            with open(path, "rb") as f:
+            with open(path, encoding="utf-8") as f:
                 existing = f.read()
-            if existing != body.encode("utf-8") and hashlib.sha256(existing).hexdigest() != previous_marker_hashes.get(relative):
+            if existing == body:
+                continue
+            if hashlib.sha256(existing.encode("utf-8")).hexdigest() != previous_marker_hashes.get(relative):
                 raise RuntimeError(f"IJPL-255205: unexpected contents in {relative}; review step #19 before refreshing")
     for relative, body in INHERITANCE_SOURCES.items():
         write(source + relative, body)
