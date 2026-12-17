@@ -2101,10 +2101,120 @@ def apply_inheritance_markers_backport(base_dir):
           '    <!-- IJPL-255205 (189eef3b): remove after upstream sync includes downward markers. -->\n    <codeInsight.lineMarkerProvider language="" implementationClass="com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider"/>\n    <registryKey key="dart.lsp.inheritance.markers.max.symbols" defaultValue="200" description="Maximum inheritance marker candidates per file"/>\n    <registryKey key="dart.lsp.inheritance.markers.quiescence.ms" defaultValue="1000" description="Inheritance marker request debounce"/>\n\n    <highlightingPassFactory implementation="com.intellij.platform.dartlsp.impl.features.highlighting.LspHighlightingPassFactory"/>')
     # Preserve the nullable-result/PSI-count contract for every existing cache. Lifecycle is opt-in.
     cache = source + "impl/features/highlightingCommon/LspHighlightingCache.kt"
-    patch(cache, "import kotlinx.coroutines.launch", "import kotlinx.coroutines.launch\nimport kotlinx.coroutines.Job\nimport kotlinx.coroutines.currentCoroutineContext\nimport kotlinx.coroutines.job\nimport kotlinx.coroutines.ensureActive")
+    # Accept the previous generated cache only by its exact normalized digest. In particular, the
+    # legacy request body also occurs inside the old opt-in branch and is not a unique upgrade anchor.
+    with open(os.path.join(platform, cache), encoding="utf-8") as f:
+        cache_text = f.read()
+    upgrading = hashlib.sha256(cache_text.encode("utf-8")).hexdigest() == "2c1867c8a790241b5b2e28726bb2673b44129cbbb285ddc7501a0ca58bb48dfe"
+
+    def previous_block(start, end):
+        offset = cache_text.index(start)
+        return cache_text[offset:cache_text.index(end, offset)].rstrip()
+
+    imports = "import kotlinx.coroutines.launch\nimport kotlinx.coroutines.Job\nimport kotlinx.coroutines.currentCoroutineContext\nimport kotlinx.coroutines.job\nimport kotlinx.coroutines.ensureActive"
+    patch(cache, imports if "import kotlinx.coroutines.Job" in cache_text else "import kotlinx.coroutines.launch",
+          imports.replace("import kotlinx.coroutines.Job", "import kotlinx.coroutines.CoroutineStart\nimport kotlinx.coroutines.Job"))
     patch(cache, "  @RequiresReadLock\n  abstract fun isSupportedForFile", "  // IJPL-255205: opt-in marker lifecycle only; remove after upstream cache sync.\n  protected open val cancellablePull: Boolean = false\n  private val inFlight = mutableMapOf<VirtualFile, Job>()\n\n  @RequiresReadLock\n  abstract fun isSupportedForFile")
-    patch(cache, "  internal fun getHighlightings(file: VirtualFile): List<LspCachedHighlighting<T>> {\n    if (!isSupportedForFile(file)) return emptyList()", "  internal fun getHighlightings(file: VirtualFile): List<LspCachedHighlighting<T>> {\n    if (!isSupportedForFile(file)) {\n      if (cancellablePull) fileClosed(file)\n      return emptyList()\n    }")
-    patch(cache, "      val infosFromServer = sendRequest(file) ?: return@launch\n      responseReceived(file, psiModCount, infosFromServer)", "      if (!cancellablePull) {\n        val infosFromServer = sendRequest(file) ?: return@launch\n        responseReceived(file, psiModCount, infosFromServer)\n        return@launch\n      }\n      val job = currentCoroutineContext().job\n      synchronized(this@LspHighlightingCache) {\n        inFlight.put(file, job)?.cancel()\n      }\n      try {\n        val infosFromServer = sendRequest(file) ?: return@launch\n        responseReceived(file, psiModCount, infosFromServer)\n      } finally {\n        synchronized(this@LspHighlightingCache) {\n          if (inFlight[file] === job) {\n            inFlight.remove(file)\n            fileToPsiModCountWhenRequestSent.remove(file)\n          }\n        }\n      }")
+    original_pull = '''  internal fun getHighlightings(file: VirtualFile): List<LspCachedHighlighting<T>> {
+    if (!isSupportedForFile(file)) return emptyList()
+
+    synchronized(this) {
+      val highlightingsSnapshot = fileToCachedHighlightingsSnapshot[file]
+
+      if (highlightingsSnapshot?.psiModCount != PsiModificationTracker.getInstance(project).modificationCount) {
+        scheduleHighlightingsUpdate(file)
+      }
+
+      if (highlightingsSnapshot == null || highlightingsSnapshot.cachedHighlightings.isEmpty()) {
+        return emptyList()
+      }
+
+      val updatedHighlightings = applyPendingEdits(file, highlightingsSnapshot.cachedHighlightings)
+
+      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(highlightingsSnapshot.psiModCount, updatedHighlightings)
+      fileToPendingEdits.remove(file)
+
+      return updatedHighlightings
+    }
+  }
+
+  private fun scheduleHighlightingsUpdate(file: VirtualFile) {
+    LspCoroutineScopeService.getInstance(project).cs.launch {
+      val psiModCount = PsiModificationTracker.getInstance(project).modificationCount
+      val previousModCount = fileToPsiModCountWhenRequestSent.put(file, psiModCount)
+      if (psiModCount == previousModCount) return@launch // the same request has been already sent
+
+      val infosFromServer = sendRequest(file) ?: return@launch
+      responseReceived(file, psiModCount, infosFromServer)
+    }
+  }'''
+    patch(cache, previous_block("  internal fun getHighlightings", "  protected abstract suspend fun sendRequest") if upgrading else original_pull,
+          '''  internal fun getHighlightings(file: VirtualFile): List<LspCachedHighlighting<T>> {
+    if (!cancellablePull && !isSupportedForFile(file)) return emptyList()
+
+    var pull: Job? = null
+    val result = synchronized(this) {
+      if (cancellablePull && !isSupportedForFile(file)) {
+        fileClosed(file)
+        return emptyList()
+      }
+      val highlightingsSnapshot = fileToCachedHighlightingsSnapshot[file]
+
+      val generation = PsiModificationTracker.getInstance(project).modificationCount
+      if (highlightingsSnapshot?.psiModCount != generation) {
+        if (cancellablePull) pull = registerPull(file, generation)
+        else scheduleHighlightingsUpdate(file)
+      }
+
+      if (highlightingsSnapshot == null || highlightingsSnapshot.cachedHighlightings.isEmpty()) {
+        return@synchronized emptyList()
+      }
+
+      val updatedHighlightings = applyPendingEdits(file, highlightingsSnapshot.cachedHighlightings)
+
+      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(highlightingsSnapshot.psiModCount, updatedHighlightings)
+      fileToPendingEdits.remove(file)
+
+      updatedHighlightings
+    }
+    pull?.start()
+    return result
+  }
+
+  // Called under the read lock and cache monitor, in that order. Dispatch cannot reorder ownership.
+  @RequiresReadLock
+  private fun registerPull(file: VirtualFile, generation: Long): Job? {
+    if (fileToPsiModCountWhenRequestSent[file] == generation) return null
+
+    val job = LspCoroutineScopeService.getInstance(project).cs.launch(start = CoroutineStart.LAZY) {
+      val infosFromServer = sendRequest(file) ?: return@launch
+      responseReceived(file, generation, infosFromServer)
+    }
+    fileToPsiModCountWhenRequestSent[file] = generation
+    val previous = inFlight.put(file, job)
+    // Also release the generation if the scope is cancelled before the body starts.
+    job.invokeOnCompletion {
+      synchronized(this@LspHighlightingCache) {
+        if (inFlight[file] === job) {
+          inFlight.remove(file)
+          fileToPsiModCountWhenRequestSent.remove(file)
+        }
+      }
+    }
+    previous?.cancel()
+    return job
+  }
+
+  private fun scheduleHighlightingsUpdate(file: VirtualFile) {
+    LspCoroutineScopeService.getInstance(project).cs.launch {
+      val psiModCount = PsiModificationTracker.getInstance(project).modificationCount
+      val previousModCount = fileToPsiModCountWhenRequestSent.put(file, psiModCount)
+      if (psiModCount == previousModCount) return@launch // the same request has been already sent
+
+      val infosFromServer = sendRequest(file) ?: return@launch
+      responseReceived(file, psiModCount, infosFromServer)
+    }
+  }''')
     legacy_response = '''  private suspend fun responseReceived(file: VirtualFile, psiModCount: Long, infosFromServer: List<Pair<Range, T>>) {
     val highlightings = readAction {
       if (psiModCount != PsiModificationTracker.getInstance(project).modificationCount) {
@@ -2120,14 +2230,18 @@ def apply_inheritance_markers_backport(base_dir):
     applyServerHighlightings(file, psiModCount, highlightings)
     onResponseReceived(file)
   }'''
-    patch(cache, legacy_response, legacy_response.replace(
-        "    val highlightings = readAction {",
-        '''    if (cancellablePull) {
+    marker_response = '''    if (cancellablePull) {
       val job = currentCoroutineContext().job
       // Keep range conversion and publication under the same read lock as the generation check.
       val applied = readAction {
-        if (psiModCount != PsiModificationTracker.getInstance(project).modificationCount) {
-          scheduleHighlightingsUpdate(file)
+        val generation = PsiModificationTracker.getInstance(project).modificationCount
+        if (psiModCount != generation) {
+          val retry = synchronized(this@LspHighlightingCache) {
+            job.ensureActive()
+            if (inFlight[file] !== job || !isSupportedForFile(file)) return@readAction false
+            registerPull(file, generation)
+          }
+          retry?.start()
           return@readAction false
         }
 
@@ -2144,10 +2258,25 @@ def apply_inheritance_markers_backport(base_dir):
       job.ensureActive()
       onResponseReceived(file)
       return
-    }
+    }'''
+    if upgrading:
+        patch(cache, previous_block("    if (cancellablePull) {\n      val job", "    val highlightings = readAction"), marker_response)
+    else:
+        patch(cache, legacy_response, legacy_response.replace("    val highlightings = readAction {",
+                                                              marker_response + "\n\n    val highlightings = readAction {"))
+    patch(cache, previous_block("  internal fun fileClosed", "    fileToCachedHighlightingsSnapshot.clear()") if upgrading
+          else "  override fun clearCache() = synchronized(this) {",
+          '''  internal fun fileClosed(file: VirtualFile) = synchronized(this) {
+    inFlight.remove(file)?.cancel()
+    fileToCachedHighlightingsSnapshot.remove(file)
+    fileToPendingEdits.remove(file)
+    fileToPsiModCountWhenRequestSent.remove(file)
+  }
 
-    val highlightings = readAction {'''))
-    patch(cache, "  override fun clearCache() = synchronized(this) {", "  internal fun fileClosed(file: VirtualFile) = synchronized(this) {\n    inFlight.remove(file)?.cancel()\n    fileToCachedHighlightingsSnapshot.remove(file)\n    fileToPendingEdits.remove(file)\n    fileToPsiModCountWhenRequestSent.remove(file)\n  }\n\n  override fun clearCache() = synchronized(this) {\n    inFlight.values.forEach { it.cancel() }\n    inFlight.clear()")
+  override fun clearCache() = synchronized(this) {
+    val pulls = inFlight.values.toList()
+    inFlight.clear()
+    pulls.forEach { it.cancel() }''')
     # patch.py owns the bundle, so append these keys after the pre-existing bundle step.
     bundle = os.path.join(base_dir, "third_party/src/main/resources/messages/DartLspBundle.properties")
     with open(bundle, encoding="utf-8") as f:
