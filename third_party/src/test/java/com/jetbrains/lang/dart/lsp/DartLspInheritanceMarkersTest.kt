@@ -17,6 +17,7 @@ import com.intellij.platform.dartlsp.api.Lsp4jServer
 import com.intellij.platform.dartlsp.api.LspCommunicationChannel
 import com.intellij.platform.dartlsp.api.LspServerDescriptor
 import com.intellij.platform.dartlsp.api.LspServerManager
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
 import com.intellij.platform.dartlsp.impl.LspServerImpl
 import com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider
 import com.intellij.psi.PsiElement
@@ -253,6 +254,64 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    fun testDefaultSupportDoesNotOptIntoDartSymbols() {
+        val support = LspInheritanceMarkersSupport()
+        assertTrue(support.isClassLikeSymbol(SymbolKind.Class))
+        assertTrue(support.isMethodLikeSymbol(SymbolKind.Method))
+        assertFalse(support.isMethodLikeSymbol(SymbolKind.Field))
+        assertFalse(support.isClassLikeSymbol(SymbolKind.Namespace))
+        val file = myFixture.configureByText("source.dart", "extension type A(int value) {}")
+        val name = Range(Position(0, 15), Position(0, 16))
+        val symbol = DocumentSymbol("A", SymbolKind.Namespace, Range(Position(0, 0), Position(0, file.textLength)), name)
+        assertFalse(support.isHierarchyOnlySymbol(project, file.virtualFile, symbol))
+        symbol.kind = SymbolKind.Field
+        assertFalse(support.isImplementationCandidate(project, file.virtualFile, symbol))
+        symbol.kind = SymbolKind.Method
+        assertTrue(support.isImplementationCandidate(project, file.virtualFile, symbol))
+    }
+
+    fun testFieldNavigatesToImplementingGetter() = checkDestination("id", "class Base { final int id = 0; }",
+        "class Concrete implements Base { int get id => 1; }", "id")
+
+    fun testStaticFieldDoesNotNavigateToUnrelatedGetter() {
+        val source = "class Base { static final int id = 0; }"
+        configure(source, "class Concrete extends Base { int get id => 1; }")
+        awaitMarker(6, "Base") // Wait for the complete snapshot, including any member requests.
+        assertEquals(listOf(6), collectMarkers().map { it.startOffset })
+    }
+
+    fun testStaticFieldsDoNotConsumeCandidateBudget() {
+        Registry.get("dart.lsp.inheritance.markers.max.symbols").setValue(2, myFixture.testRootDisposable)
+        val source = "class Base { static final int first = 0, second = 1; final int id = 2; }"
+        configure(source, "class Concrete implements Base { int get id => 3; }")
+        awaitMarker(source.indexOf("id"), "id") // Only Base and the instance field fit.
+    }
+
+    fun testExtensionTypeOnlyQueriesItsDeclaration() {
+        // Even an empty response for Plain or ping would consume another candidate and suppress A.
+        Registry.get("dart.lsp.inheritance.markers.max.symbols").setValue(1, myFixture.testRootDisposable)
+        val source = "extension Plain on int {}\nextension type A(int value) { void ping() {} }"
+        val (target, text) = configure(source, "extension type B(int value) implements A {}")
+        val marker = awaitMarker(source.indexOf("A"), "A")
+        assertEquals(listOf(source.indexOf("A")), collectMarkers().map { it.startOffset })
+        navigate(marker, target, text.indexOf("B"))
+    }
+
+    fun testFieldsCountTowardDefaultCandidateLimit() {
+        assertEquals(200, Registry.intValue("dart.lsp.inheritance.markers.max.symbols"))
+        val fields = (1..198).joinToString("\n") { "int f$it = 0;" }
+        configure("class Base {}\nclass Fields {\n$fields\n}", "class Concrete extends Base {}")
+        awaitMarker(6, "Base") // Two classes plus 198 fields, even though Fields has no subtypes.
+        WriteCommandAction.runWriteCommandAction(project) {
+            val document = myFixture.editor.document
+            document.insertString(document.textLength - 1, "int extra = 0;\n")
+        }
+        PlatformTestUtil.waitWithEventsDispatching("201 candidates suppress the whole snapshot", {
+            collectMarkers().isEmpty()
+        }, 10)
+        assertNull(legacyAt(6))
     }
 
     fun testGetter() = checkDestination("value", "abstract class Base { int get value; }",

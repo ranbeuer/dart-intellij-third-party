@@ -19,9 +19,6 @@ import com.intellij.platform.dartlsp.api.LspServer
 import com.intellij.platform.dartlsp.api.LspServerListener
 import com.intellij.platform.dartlsp.api.LspServerNotificationsHandler
 import com.intellij.platform.dartlsp.api.ProjectWideLspServerDescriptor
-import com.jetbrains.lang.dart.analyzer.DartLocalFileInfo
-import com.jetbrains.lang.dart.analyzer.getDartFileInfo
-import com.jetbrains.lang.dart.ide.errorTreeView.DartProblemsView
 import com.intellij.platform.dartlsp.api.customization.LspCallHierarchySupport
 import com.intellij.platform.dartlsp.api.customization.LspCodeActionsCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspCodeActionsDisabled
@@ -78,26 +75,38 @@ import com.intellij.platform.dartlsp.api.customization.LspSignatureHelpDisabled
 import com.intellij.platform.dartlsp.api.customization.LspSignatureHelpSupport
 import com.intellij.platform.dartlsp.api.customization.LspTypeHierarchySupport
 import com.intellij.platform.dartlsp.api.customization.LspWorkspaceSymbolDisabled
+import com.intellij.platform.dartlsp.util.getRangeInDocument
 import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiManager
+import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.util.io.URLUtil
 import com.jetbrains.lang.dart.DartFileType
 import com.jetbrains.lang.dart.analyzer.DartAnalysisServerService
+import com.jetbrains.lang.dart.analyzer.DartLocalFileInfo
+import com.jetbrains.lang.dart.analyzer.getDartFileInfo
 import com.jetbrains.lang.dart.highlight.DartSyntaxHighlighterColors
+import com.jetbrains.lang.dart.ide.errorTreeView.DartProblemsView
 import com.jetbrains.lang.dart.ide.toolingDaemon.DartToolingDaemonService
+import com.jetbrains.lang.dart.psi.DartComponentName
+import com.jetbrains.lang.dart.psi.DartExtensionTypeDeclaration
+import com.jetbrains.lang.dart.psi.DartVarAccessDeclaration
+import com.jetbrains.lang.dart.psi.DartVarDeclarationListPart
 import com.jetbrains.lang.dart.sdk.DartConfigurable
+import javax.swing.Icon
 import org.eclipse.lsp4j.ClientCapabilities
 import org.eclipse.lsp4j.CodeAction
 import org.eclipse.lsp4j.CodeActionKind
 import org.eclipse.lsp4j.CompletionItem
 import org.eclipse.lsp4j.CompletionItemKind
 import org.eclipse.lsp4j.ConfigurationItem
+import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.InitializeResult
 import org.eclipse.lsp4j.PublishDiagnosticsCapabilities
 import org.eclipse.lsp4j.PublishDiagnosticsParams
 import org.eclipse.lsp4j.SemanticTokenModifiers
 import org.eclipse.lsp4j.SemanticTokenTypes
+import org.eclipse.lsp4j.SymbolKind
 import org.eclipse.lsp4j.TextDocumentClientCapabilities
-import javax.swing.Icon
 
 /**
  * Configuration descriptor that defines how the JetBrains LSP client communicates with the Dart Bridge server.
@@ -296,8 +305,31 @@ private object DartLspInheritanceMarkersSupport : LspInheritanceMarkersSupport()
     override fun shouldAskServerForMarkers(file: VirtualFile): Boolean =
         file.isInLocalFileSystem && file.extension.equals("dart", ignoreCase = true)
 
-    override fun isMethodLikeSymbol(kind: org.eclipse.lsp4j.SymbolKind): Boolean =
-        super.isMethodLikeSymbol(kind) || kind == org.eclipse.lsp4j.SymbolKind.Property
+    override fun isMethodLikeSymbol(kind: SymbolKind): Boolean =
+        super.isMethodLikeSymbol(kind) || kind == SymbolKind.Property
+
+    override fun isImplementationCandidate(project: Project, file: VirtualFile, symbol: DocumentSymbol): Boolean {
+        if (symbol.kind != SymbolKind.Field) return super.isImplementationCandidate(project, file, symbol)
+        // The server can return unrelated instance getters for static fields of the same name.
+        val psi = PsiManager.getInstance(project).findFile(file) ?: return false
+        val document = psi.viewProvider.document ?: return false
+        val selection = getRangeInDocument(document, symbol.selectionRange) ?: return false
+        val name = PsiTreeUtil.getParentOfType(psi.findElementAt(selection.startOffset), DartComponentName::class.java) ?: return false
+        if (name.textRange != selection) return false
+        val field = name.parent
+        if (field !is DartVarAccessDeclaration && field !is DartVarDeclarationListPart) return false
+        return !field.isStatic
+    }
+
+    override fun isHierarchyOnlySymbol(project: Project, file: VirtualFile, symbol: DocumentSymbol): Boolean {
+        // Dart reports both ordinary extensions and extension types as Namespace.
+        if (symbol.kind != SymbolKind.Namespace) return false
+        val psi = PsiManager.getInstance(project).findFile(file) ?: return false
+        val document = psi.viewProvider.document ?: return false
+        val selection = getRangeInDocument(document, symbol.selectionRange) ?: return false
+        val declaration = PsiTreeUtil.getParentOfType(psi.findElementAt(selection.startOffset), DartExtensionTypeDeclaration::class.java)
+        return declaration?.componentNameList?.firstOrNull()?.textRange == selection
+    }
 }
 
 private object DartLspFormattingSupport : LspFormattingSupport() {

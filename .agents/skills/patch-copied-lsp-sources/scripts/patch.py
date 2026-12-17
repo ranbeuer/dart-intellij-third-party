@@ -2064,11 +2064,19 @@ def apply_inheritance_markers_backport(base_dir):
             raise RuntimeError(f"IJPL-255205 markers: unexpected anchor in {relative}")
         write(relative, content.replace(old, new))
 
-    # Accept exactly the prior generated files when upgrading from the synchronous marker pulls.
+    # Accept only exact prior marker templates (universal newlines normalize CRLF before hashing).
     import hashlib
     previous_marker_hashes = {
-        "impl/features/lineMarkers/LspInheritanceMarkersRequests.kt": "ef4890b9d3e5a8abccdaa83c7550c5e1903cba07b7d95d37965a044ffae8f548",
-        "impl/features/lineMarkers/LspInheritanceMarkersCache.kt": "d0be6b8d3fa2216c625a445fddad503e17d533f8c065308effff8289adffb705",
+        "impl/features/lineMarkers/LspInheritanceMarkersRequests.kt": {
+            "ef4890b9d3e5a8abccdaa83c7550c5e1903cba07b7d95d37965a044ffae8f548",
+        },
+        "api/customization/LspInheritanceMarkersCustomizer.kt": {
+            "59e60223e6a4408df0d0e970932575f3b7bcb5a0996257a33eae4ac322c47ea2",
+        },
+        "impl/features/lineMarkers/LspInheritanceMarkersCache.kt": {
+            "562e86d820100159447d8a8ff4857124aa12e7f2f73ba6a3d5d28c0afbf0251d",
+            "d0be6b8d3fa2216c625a445fddad503e17d533f8c065308effff8289adffb705",
+        },
     }
     # Reject unfamiliar generated files before writing any of the marker sources.
     for relative, body in INHERITANCE_SOURCES.items():
@@ -2078,7 +2086,8 @@ def apply_inheritance_markers_backport(base_dir):
                 existing = f.read()
             if existing == body:
                 continue
-            if hashlib.sha256(existing.encode("utf-8")).hexdigest() != previous_marker_hashes.get(relative):
+            digest = hashlib.sha256(existing.encode("utf-8")).hexdigest()
+            if digest not in previous_marker_hashes.get(relative, set()):
                 raise RuntimeError(f"IJPL-255205: unexpected contents in {relative}; review step #19 before refreshing")
     for relative, body in INHERITANCE_SOURCES.items():
         write(source + relative, body)
@@ -2309,7 +2318,9 @@ INHERITANCE_SOURCES = {
 "api/customization/LspInheritanceMarkersCustomizer.kt": '''// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
 package com.intellij.platform.dartlsp.api.customization
 
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.SymbolKind
 
@@ -2327,6 +2338,13 @@ open class LspInheritanceMarkersSupport : LspInheritanceMarkersCustomizer() {
   open fun isMethodLikeSymbol(kind: SymbolKind): Boolean = kind == SymbolKind.Method || kind == SymbolKind.Function
   open fun isClassLikeSymbol(kind: SymbolKind): Boolean =
     kind == SymbolKind.Class || kind == SymbolKind.Interface || kind == SymbolKind.Struct
+
+  /** Called under a read action before counting member candidates against the file budget. */
+  open fun isImplementationCandidate(project: Project, file: VirtualFile, symbol: DocumentSymbol): Boolean =
+    isMethodLikeSymbol(symbol.kind)
+
+  /** Called under a read action for additional hierarchy targets whose members cannot be overridden. */
+  open fun isHierarchyOnlySymbol(project: Project, file: VirtualFile, symbol: DocumentSymbol): Boolean = false
 }
 
 object LspInheritanceMarkersDisabled : LspInheritanceMarkersCustomizer()
@@ -2471,14 +2489,21 @@ internal class LspInheritanceMarkersCache(private val server: LspServerImpl) : L
       blockingContext { server.requestExecutor.getDocumentSymbolsCaching(file) }
     } ?: return null
     val all = flatten(roots)
-    val methods = if (implementationAllowed(file)) all.filter {
-      it.parent?.kind == SymbolKind.Interface && customizer.isMethodLikeSymbol(it.symbol.kind)
-    } else emptyList()
-    val containers = if (hierarchyAllowed(file)) all.filter { customizer.isClassLikeSymbol(it.symbol.kind) } else emptyList()
-    val classMethods = if (implementationAllowed(file) && hierarchyAllowed(file)) all.filter {
-      it.parent != null && it.parent.kind != SymbolKind.Interface &&
-      customizer.isClassLikeSymbol(it.parent.kind) && customizer.isMethodLikeSymbol(it.symbol.kind)
-    } else emptyList()
+    val implementation = implementationAllowed(file)
+    val hierarchy = hierarchyAllowed(file)
+    val (methods, containers, classMethods) = readAction {
+      val methods = if (implementation) all.filter {
+        it.parent?.kind == SymbolKind.Interface && customizer.isImplementationCandidate(project, file, it.symbol)
+      } else emptyList()
+      val containers = if (hierarchy) all.filter {
+        customizer.isClassLikeSymbol(it.symbol.kind) || customizer.isHierarchyOnlySymbol(project, file, it.symbol)
+      } else emptyList()
+      val classMethods = if (implementation && hierarchy) all.filter {
+        it.parent != null && it.parent.kind != SymbolKind.Interface &&
+        customizer.isClassLikeSymbol(it.parent.kind) && customizer.isImplementationCandidate(project, file, it.symbol)
+      } else emptyList()
+      Triple(methods, containers, classMethods)
+    }
     val candidateCount = methods.size + containers.size + classMethods.size
     if (candidateCount > Registry.intValue("dart.lsp.inheritance.markers.max.symbols", 200)) {
       thisLogger().debug("Skipped inheritance markers for ${file.name}: $candidateCount candidates")

@@ -60,14 +60,21 @@ internal class LspInheritanceMarkersCache(private val server: LspServerImpl) : L
       blockingContext { server.requestExecutor.getDocumentSymbolsCaching(file) }
     } ?: return null
     val all = flatten(roots)
-    val methods = if (implementationAllowed(file)) all.filter {
-      it.parent?.kind == SymbolKind.Interface && customizer.isMethodLikeSymbol(it.symbol.kind)
-    } else emptyList()
-    val containers = if (hierarchyAllowed(file)) all.filter { customizer.isClassLikeSymbol(it.symbol.kind) } else emptyList()
-    val classMethods = if (implementationAllowed(file) && hierarchyAllowed(file)) all.filter {
-      it.parent != null && it.parent.kind != SymbolKind.Interface &&
-      customizer.isClassLikeSymbol(it.parent.kind) && customizer.isMethodLikeSymbol(it.symbol.kind)
-    } else emptyList()
+    val implementation = implementationAllowed(file)
+    val hierarchy = hierarchyAllowed(file)
+    val (methods, containers, classMethods) = readAction {
+      val methods = if (implementation) all.filter {
+        it.parent?.kind == SymbolKind.Interface && customizer.isImplementationCandidate(project, file, it.symbol)
+      } else emptyList()
+      val containers = if (hierarchy) all.filter {
+        customizer.isClassLikeSymbol(it.symbol.kind) || customizer.isHierarchyOnlySymbol(project, file, it.symbol)
+      } else emptyList()
+      val classMethods = if (implementation && hierarchy) all.filter {
+        it.parent != null && it.parent.kind != SymbolKind.Interface &&
+        customizer.isClassLikeSymbol(it.parent.kind) && customizer.isImplementationCandidate(project, file, it.symbol)
+      } else emptyList()
+      Triple(methods, containers, classMethods)
+    }
     val candidateCount = methods.size + containers.size + classMethods.size
     if (candidateCount > Registry.intValue("dart.lsp.inheritance.markers.max.symbols", 200)) {
       thisLogger().debug("Skipped inheritance markers for ${file.name}: $candidateCount candidates")
