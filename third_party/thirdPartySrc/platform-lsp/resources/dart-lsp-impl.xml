@@ -2,6 +2,10 @@
 
   <extensions defaultExtensionNs="com.intellij">
     <registryKey defaultValue="100" description="LSP server connect timeout" key="dart.lsp.server.connect.timeout"/>
+    <registryKey key="dart.lsp.inheritance.markers.max.symbols" defaultValue="200"
+                 description="Maximum symbol count per file for the LSP inheritance gutter markers"/>
+    <registryKey key="dart.lsp.inheritance.markers.quiescence.ms" defaultValue="1000"
+                 description="How long the document must stay stable before an LSP inheritance markers pull, in milliseconds"/>
     <notificationGroup id="Dart: LSP window/showMessage"
                        displayType="BALLOON"
                        bundle="messages.DartLspBundle"
@@ -41,6 +45,8 @@
              key="completion"
              order="after priority, before prefix"
              implementationClass="com.intellij.platform.dartlsp.impl.features.completion.LspCompletionWeigher"/>
+    <codeInsight.lineMarkerProvider language=""
+                                    implementationClass="com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider"/>
     <codeInsight.codeVisionProvider implementation="com.intellij.platform.dartlsp.impl.features.codeLens.LspCodeVisionProvider"/>
     <config.codeVisionGroupSettingProvider implementation="com.intellij.platform.dartlsp.impl.features.codeLens.LspCodeVisionGroupSettingProvider"/>
     <codeInsight.inlayProviderFactory implementation="com.intellij.platform.dartlsp.impl.features.inlayHint.LspInlayHintsProviderFactory"/>

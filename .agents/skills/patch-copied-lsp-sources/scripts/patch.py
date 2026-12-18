@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import sys
+from pathlib import Path
 
 def main():
     parser = argparse.ArgumentParser(description="Copy and patch JetBrains LSP sources into the Dart plugin.")
@@ -262,6 +263,14 @@ lsp.rename.action.text=LSP-Based Rename
 
 lsp.will.rename.files.progress.title=Collecting references\\u2026
 lsp.will.rename.files.skip=Skip
+
+lineMarkers.LspInheritanceLineMarkerProvider.name=LSP Overridden and Implemented Declarations
+lineMarkers.tooltip.has.implementations=Has implementations
+lineMarkers.tooltip.is.overridden=Is overridden
+lineMarkers.tooltip.has.subtypes=Has subtypes
+lineMarkers.popup.title.implementations=Implementations of {0}
+lineMarkers.popup.title.overrides=Overriding Declarations of {0}
+lineMarkers.popup.title.subtypes=Subtypes of {0}
 '''
 
     with open(properties_path, "w", encoding="utf-8") as f:
@@ -1786,6 +1795,10 @@ private class LspRenameTargetFile(
             with open(structure_view_factory_path, "w", encoding="utf-8") as f:
                 f.write(factory_content)
 
+    # 24. Inheritance gutters, IJPL-255205, JetBrains/intellij-community e7be2e98.
+    # Drop after syncing the upstream implementation; see SKILL.md for snapshot adaptations.
+    apply_marker_backport(Path(walk_dir))
+
     print("Patch applied successfully!")
 
 def apply_implementation_navigation_backport(base_dir):
@@ -2295,6 +2308,36 @@ def apply_disposal_guard_patches(base_dir):
             ),
         ],
     )
+
+def apply_marker_backport(platform):
+    """Apply exact, unique hunks only. Validate all targets before writing any of them."""
+    patch = Path(__file__).with_name("markers") / "ijpl-255205.patch"
+    changes = {}
+    for section in patch.read_text(encoding="utf-8").split("diff --git ")[1:]:
+        header, *hunks = re.split(r"^@@ .*?@@.*\n", section, flags=re.MULTILINE)
+        path = platform / header.split("+++ b/")[1].strip()
+        raw = path.read_bytes() if path.exists() else None
+        original = raw.decode("utf-8").replace("\r\n", "\n") if raw is not None else None
+        content = original
+        for hunk in hunks:
+            lines = hunk.splitlines(keepends=True)
+            old = "".join(line[1:] if line != "\n" else line for line in lines if not line.startswith("+"))
+            new = "".join(line[1:] if line != "\n" else line for line in lines if not line.startswith("-"))
+            if "--- /dev/null" in header and original is None:
+                content = new
+            elif content is not None and content.count(new) == 1 and (old or content == new):
+                continue
+            elif old and content is not None and content.count(old) == 1:
+                content = content.replace(old, new, 1)
+            else:
+                raise RuntimeError(f"patch.py step 24: unrecognized source or ambiguous anchor in {path}")
+        if content != original:
+            newline = "\r\n" if raw and b"\r\n" in raw else "\n"
+            changes[path] = content.replace("\n", newline).encode("utf-8")
+
+    for path, data in changes.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
 
 if __name__ == "__main__":
     main()
