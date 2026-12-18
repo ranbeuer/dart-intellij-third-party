@@ -36,6 +36,7 @@ import com.jetbrains.lang.dart.ide.marker.DartServerOverrideMarkerProvider
 import com.jetbrains.lang.dart.psi.DartComponentName
 import com.jetbrains.lang.dart.sdk.DartConfigurable
 import com.jetbrains.lang.dart.util.DartTestUtils
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.job
 import org.eclipse.lsp4j.*
 import org.eclipse.lsp4j.jsonrpc.Launcher
@@ -216,7 +217,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         app.runWriteAction(Runnable { server.documentSyncManager.close(source.virtualFile) })
         assertEmpty(collectMarkers())
         val scope = manager.cs.coroutineContext.job
-        val opened = app.runWriteAction<List<kotlinx.coroutines.Job>> {
+        val opened = app.runWriteAction<List<Job>> {
             for (file in listOf(source, target)) {
                 status.markFileUpToDate(file.viewProvider.document!!, Pass.SLOW_LINE_MARKERS)
                 assertNull(status.getFileDirtyScope(file.viewProvider.document!!, file, Pass.SLOW_LINE_MARKERS))

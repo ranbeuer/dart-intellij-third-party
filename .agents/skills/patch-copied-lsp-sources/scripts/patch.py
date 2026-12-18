@@ -2102,9 +2102,19 @@ def apply_inheritance_markers_backport(base_dir):
     patch(source + "api/customization/LspCustomization.kt",
           "  open val codeLensCustomizer: LspCodeLensCustomizer = LspCodeLensSupport()",
           "  open val codeLensCustomizer: LspCodeLensCustomizer = LspCodeLensSupport()\n\n  /** IJPL-255205 (189eef3b): remove after upstream sync includes downward markers. */\n  open val inheritanceMarkersCustomizer: LspInheritanceMarkersCustomizer = LspInheritanceMarkersDisabled")
-    patch(source + "impl/features/highlightingCommon/LspHighlightingCacheRegistry.kt",
-          "  internal val codeLensCache = register(LspCodeLensCache(lspServer))",
-          "  internal val codeLensCache = register(LspCodeLensCache(lspServer))\n  internal val inheritanceMarkersCache = register(com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceMarkersCache(lspServer))")
+    registry = source + "impl/features/highlightingCommon/LspHighlightingCacheRegistry.kt"
+    color_import = "import com.intellij.platform.dartlsp.impl.features.inlayHintColor.LspDocumentColorCache"
+    marker_class = "com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceMarkersCache"
+    patch(registry, color_import, f"{color_import}\nimport {marker_class}")
+    code_lens = "  internal val codeLensCache = register(LspCodeLensCache(lspServer))"
+    registration = "  internal val inheritanceMarkersCache = register(LspInheritanceMarkersCache(lspServer))"
+    previous = f"  internal val inheritanceMarkersCache = register({marker_class}(lspServer))"
+    with open(os.path.join(platform, registry), encoding="utf-8") as f:
+        previously_patched = previous in f.read()
+    if previously_patched:
+        patch(registry, previous, registration)
+    else:
+        patch(registry, code_lens, f"{code_lens}\n{registration}")
     patch(source + "impl/LspServerImpl.kt",
           "  private val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)",
           "  internal val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)")

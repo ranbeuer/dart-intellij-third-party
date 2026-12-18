@@ -15,6 +15,7 @@ import com.intellij.platform.dartlsp.impl.features.highlighting.LspSemanticToken
 import com.intellij.platform.dartlsp.impl.features.highlighting.copyDiagnosticWithRange
 import com.intellij.platform.dartlsp.impl.features.inlayHint.LspInlayHintsCache
 import com.intellij.platform.dartlsp.impl.features.inlayHintColor.LspDocumentColorCache
+import com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceMarkersCache
 import com.intellij.platform.dartlsp.util.getLsp4jRange
 import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
 import org.eclipse.lsp4j.Diagnostic
@@ -31,7 +32,7 @@ internal class LspHighlightingCacheRegistry(private val lspServer: LspServerImpl
   internal val documentColorCache = register(LspDocumentColorCache(lspServer))
   internal val foldingRangeCache = register(LspFoldingRangeCache(lspServer))
   internal val codeLensCache = register(LspCodeLensCache(lspServer))
-  internal val inheritanceMarkersCache = register(com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceMarkersCache(lspServer))
+  internal val inheritanceMarkersCache = register(LspInheritanceMarkersCache(lspServer))
 
   private fun <T : LspHighlightingCache<*>> register(cache: T): T {
     allCaches.add(cache)
