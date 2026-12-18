@@ -26,6 +26,7 @@ import com.intellij.platform.dartlsp.impl.LspServerImpl
 import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
 import com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider
 import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.builders.ModuleFixtureBuilder
@@ -97,8 +98,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         // The separate upward gutter remains legacy, even while downward markers use LSP.
         PlatformTestUtil.waitWithEventsDispatching("Legacy upward marker", {
             ReadAction.compute<Boolean, RuntimeException> {
-                val targetPsi = myFixture.psiManager.findFile(target)!!
-                val name = PsiTreeUtil.getParentOfType(targetPsi.findElementAt(targetOffset), DartComponentName::class.java)!!
+                val name = componentNameAt(psiFileFor(target), targetOffset)
                 DartServerOverrideMarkerProvider().getLineMarkerInfo(name) != null
             }
         }, 10)
@@ -152,7 +152,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
             val marker = awaitMarker(6, "Base")
             assertEquals(1, requests.get())
             failRefresh.complete(Unit)
-            navigate(marker, myFixture.findFileInTempDir("target.dart")!!, "import 'source.dart';\nclass ".length)
+            navigate(marker, targetFile(), "import 'source.dart';\nclass ".length)
             assertEquals("The click must refresh subtypes", 2, requests.get())
         }
     }
@@ -210,7 +210,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         val manager = LspServerManagerImpl.getInstanceImpl(project)
         val server = manager.getServersForProvider(DartLspServerSupportProvider::class.java).single() as LspServerImpl
         val source = myFixture.file
-        val target = myFixture.psiManager.findFile(myFixture.findFileInTempDir("target.dart")!!)!!
+        val target = psiFileFor(targetFile())
         val status = (DaemonCodeAnalyzer.getInstance(project) as DaemonCodeAnalyzerImpl).fileStatusMap
         val app = ApplicationManager.getApplication()
         // Keep the editor open but replay registration after the provider has already returned.
@@ -219,8 +219,9 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         val scope = manager.cs.coroutineContext.job
         val opened = app.runWriteAction<List<Job>> {
             for (file in listOf(source, target)) {
-                status.markFileUpToDate(file.viewProvider.document!!, Pass.SLOW_LINE_MARKERS)
-                assertNull(status.getFileDirtyScope(file.viewProvider.document!!, file, Pass.SLOW_LINE_MARKERS))
+                val document = documentFor(file)
+                status.markFileUpToDate(document, Pass.SLOW_LINE_MARKERS)
+                assertNull(status.getFileDirtyScope(document, file, Pass.SLOW_LINE_MARKERS))
             }
             val before = scope.children.toSet()
             server.documentSyncManager.open(source.virtualFile)
@@ -231,9 +232,9 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         val done = CountDownLatch(opened.size)
         opened.forEach { it.invokeOnCompletion { done.countDown() } }
         assertTrue("Open work completed", done.await(10, TimeUnit.SECONDS))
-        assertNull("No project-wide restart", status.getFileDirtyScope(target.viewProvider.document!!, target, Pass.SLOW_LINE_MARKERS))
+        assertNull("No project-wide restart", status.getFileDirtyScope(documentFor(target), target, Pass.SLOW_LINE_MARKERS))
         assertEquals("Only a supported, still-open file needs another marker pass", symbols && !closeImmediately,
-            status.getFileDirtyScope(source.viewProvider.document!!, source, Pass.SLOW_LINE_MARKERS) != null)
+            status.getFileDirtyScope(documentFor(source), source, Pass.SLOW_LINE_MARKERS) != null)
     }
 
     fun testWriteDoesNotRestartPendingDocumentSymbols() {
@@ -463,8 +464,25 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         }, 10)
     }
 
+    private fun targetFile() = checkNotNull(myFixture.findFileInTempDir("target.dart")) {
+        "Expected target.dart in the test fixture"
+    }
+
+    private fun psiFileFor(file: VirtualFile) = checkNotNull(myFixture.psiManager.findFile(file)) {
+        "Expected a PSI file for ${file.path}"
+    }
+
+    private fun documentFor(file: PsiFile) = checkNotNull(file.viewProvider.document) {
+        "Expected a document for ${file.name}"
+    }
+
+    private fun componentNameAt(file: PsiFile, offset: Int) =
+        checkNotNull(PsiTreeUtil.getParentOfType(file.findElementAt(offset), DartComponentName::class.java)) {
+            "Expected a Dart component name at offset $offset in ${file.name}"
+        }
+
     private fun legacyAt(offset: Int): LineMarkerInfo<*>? = ReadAction.compute<LineMarkerInfo<*>?, RuntimeException> {
-        val name = PsiTreeUtil.getParentOfType(myFixture.file.findElementAt(offset), DartComponentName::class.java)!!
+        val name = componentNameAt(myFixture.file, offset)
         DartServerImplementationsMarkerProvider().getLineMarkerInfo(name)
     }
 
@@ -508,7 +526,10 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
     private fun click(marker: LineMarkerInfo<*>) {
         @Suppress("UNCHECKED_CAST")
         marker as LineMarkerInfo<PsiElement>
-        marker.navigationHandler!!.navigate(null, marker.element)
+        val handler = checkNotNull(marker.navigationHandler) {
+            "Expected a navigation handler for the marker at offset ${marker.startOffset}"
+        }
+        handler.navigate(null, marker.element)
     }
 
     private fun navigate(marker: LineMarkerInfo<*>, target: VirtualFile, offset: Int) {
