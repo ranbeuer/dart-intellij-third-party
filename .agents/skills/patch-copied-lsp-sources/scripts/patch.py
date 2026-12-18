@@ -2070,6 +2070,7 @@ def apply_inheritance_markers_backport(base_dir):
         "impl/features/lineMarkers/LspInheritanceLineMarkerProvider.kt": {
             "d1ff2d1f3e5a81c6855b3ad93a2afe7b2a779c41612e98201fefb8f91b3e201a",
             "e98f31e5d74594febde80d50243ffac0a64f1f92dc78d1b7a87cf2eec4e2ddaf",
+            "c09ac5fb7da48dfc420a75a4cb00a2661a7a2d958df6bdc63e2f61ab3f805b8b",
         },
         "impl/features/lineMarkers/LspInheritanceMarkersRequests.kt": {
             "ef4890b9d3e5a8abccdaa83c7550c5e1903cba07b7d95d37965a044ffae8f548",
@@ -2601,6 +2602,7 @@ import com.intellij.openapi.application.readAction
 import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.editor.markup.GutterIconRenderer
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.DumbAware
@@ -2613,6 +2615,7 @@ import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkerKind
 import com.intellij.platform.dartlsp.impl.LspServerImpl
 import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
 import com.intellij.platform.dartlsp.impl.LspCoroutineScopeService
+import com.intellij.platform.dartlsp.util.getLsp4jPosition
 import com.intellij.platform.dartlsp.util.navigateOrShowPopup
 import com.intellij.psi.PsiElement
 import kotlinx.coroutines.CancellationException
@@ -2694,8 +2697,8 @@ internal class LspInheritanceMarkerNavigationHandler(
       if (!readAction { server.highlightingCacheRegistry.inheritanceMarkersCache.supportsMarkerKind(file, marker.kind) }) return@launch
       val locations = withBackgroundProgress(server.project, title) {
         val position = readAction {
-          com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(file)?.let {
-            if (offset > it.textLength) null else com.intellij.platform.dartlsp.util.getLsp4jPosition(it, offset)
+          FileDocumentManager.getInstance().getDocument(file)?.let {
+            if (offset > it.textLength) null else getLsp4jPosition(it, offset)
           }
         }
         val fresh = position?.let {

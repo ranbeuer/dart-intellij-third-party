@@ -13,6 +13,7 @@ import com.intellij.openapi.application.readAction
 import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.editor.markup.GutterIconRenderer
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.DumbAware
@@ -25,6 +26,7 @@ import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkerKind
 import com.intellij.platform.dartlsp.impl.LspServerImpl
 import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
 import com.intellij.platform.dartlsp.impl.LspCoroutineScopeService
+import com.intellij.platform.dartlsp.util.getLsp4jPosition
 import com.intellij.platform.dartlsp.util.navigateOrShowPopup
 import com.intellij.psi.PsiElement
 import kotlinx.coroutines.CancellationException
@@ -106,8 +108,8 @@ internal class LspInheritanceMarkerNavigationHandler(
       if (!readAction { server.highlightingCacheRegistry.inheritanceMarkersCache.supportsMarkerKind(file, marker.kind) }) return@launch
       val locations = withBackgroundProgress(server.project, title) {
         val position = readAction {
-          com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(file)?.let {
-            if (offset > it.textLength) null else com.intellij.platform.dartlsp.util.getLsp4jPosition(it, offset)
+          FileDocumentManager.getInstance().getDocument(file)?.let {
+            if (offset > it.textLength) null else getLsp4jPosition(it, offset)
           }
         }
         val fresh = position?.let {
