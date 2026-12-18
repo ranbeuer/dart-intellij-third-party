@@ -302,6 +302,7 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
 
 // Dart reports accessors as Property, operators as Method, and mixins as Class.
 private object DartLspInheritanceMarkersSupport : LspInheritanceMarkersSupport() {
+    // LspOpenedFilesService skips non-local files, and inheritance markers require an open LSP document.
     override fun shouldAskServerForMarkers(file: VirtualFile): Boolean =
         file.isInLocalFileSystem && file.extension.equals("dart", ignoreCase = true)
 
