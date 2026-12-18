@@ -142,6 +142,10 @@ class LspServerImpl internal constructor(
 
   internal fun notifyFileOpened(file: VirtualFile) {
     eventBroadcaster.fileOpened(this, file)
+    // IJPL-255205: the first marker pass may have finished before this file was registered.
+    LspServerManagerImpl.getInstanceImpl(project).cs.launch {
+      highlightingCacheRegistry.inheritanceMarkersCache.refreshMarkers(file)
+    }
   }
 
   override fun sendNotification(lsp4jSender: (Lsp4jServer) -> Unit): Unit =

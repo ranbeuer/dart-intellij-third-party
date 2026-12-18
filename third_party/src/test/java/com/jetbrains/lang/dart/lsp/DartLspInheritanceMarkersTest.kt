@@ -5,6 +5,9 @@
  */
 package com.jetbrains.lang.dart.lsp
 
+import com.intellij.codeHighlighting.Pass
+import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
+import com.intellij.codeInsight.daemon.impl.DaemonCodeAnalyzerImpl
 import com.intellij.codeInsight.daemon.LineMarkerInfo
 import com.intellij.codeInsight.daemon.LineMarkerProviders
 import com.intellij.openapi.application.ApplicationManager
@@ -19,6 +22,7 @@ import com.intellij.platform.dartlsp.api.LspServerDescriptor
 import com.intellij.platform.dartlsp.api.LspServerManager
 import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
 import com.intellij.platform.dartlsp.impl.LspServerImpl
+import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
 import com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider
 import com.intellij.psi.PsiElement
 import com.intellij.psi.util.PsiTreeUtil
@@ -31,6 +35,7 @@ import com.jetbrains.lang.dart.ide.marker.DartServerOverrideMarkerProvider
 import com.jetbrains.lang.dart.psi.DartComponentName
 import com.jetbrains.lang.dart.sdk.DartConfigurable
 import com.jetbrains.lang.dart.util.DartTestUtils
+import kotlinx.coroutines.job
 import org.eclipse.lsp4j.*
 import org.eclipse.lsp4j.jsonrpc.Launcher
 import org.eclipse.lsp4j.jsonrpc.messages.Either
@@ -40,7 +45,9 @@ import org.eclipse.lsp4j.services.WorkspaceService
 import java.net.ServerSocket
 import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() {
@@ -126,6 +133,42 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         assertNull("An empty LSP result does not restore the legacy marker", legacyAt(6))
         assertNotNull("Without implementation capability the member stays legacy",
             legacyAt(myFixture.file.text.indexOf("method")))
+    }
+
+    fun testOpenReschedulesMissedMarkerPassForSourceOnly() = checkOpening(symbols = true)
+
+    fun testUnsupportedOpenDoesNotRescheduleMarkerPass() = checkOpening(symbols = false)
+
+    fun testCloseBeforeOpenRefreshDoesNotRescheduleMarkerPass() = checkOpening(symbols = true, closeImmediately = true)
+
+    private fun checkOpening(symbols: Boolean, closeImmediately: Boolean = false) = withEndpoint(symbols) {
+        val manager = LspServerManagerImpl.getInstanceImpl(project)
+        val server = manager.getServersForProvider(DartLspServerSupportProvider::class.java).single() as LspServerImpl
+        val source = myFixture.file
+        val target = myFixture.psiManager.findFile(myFixture.findFileInTempDir("target.dart")!!)!!
+        val status = (DaemonCodeAnalyzer.getInstance(project) as DaemonCodeAnalyzerImpl).fileStatusMap
+        val app = ApplicationManager.getApplication()
+        // Keep the editor open but replay registration after the provider has already returned.
+        app.runWriteAction(Runnable { server.documentSyncManager.close(source.virtualFile) })
+        assertEmpty(collectMarkers())
+        val scope = manager.cs.coroutineContext.job
+        val opened = app.runWriteAction<List<kotlinx.coroutines.Job>> {
+            for (file in listOf(source, target)) {
+                status.markFileUpToDate(file.viewProvider.document!!, Pass.SLOW_LINE_MARKERS)
+                assertNull(status.getFileDirtyScope(file.viewProvider.document!!, file, Pass.SLOW_LINE_MARKERS))
+            }
+            val before = scope.children.toSet()
+            server.documentSyncManager.open(source.virtualFile)
+            if (closeImmediately) server.documentSyncManager.close(source.virtualFile)
+            scope.children.filterNot { it in before }.toList()
+        }
+        // Drain only work scheduled by open, without pumping unrelated daemon/DAS events or collecting again.
+        val done = CountDownLatch(opened.size)
+        opened.forEach { it.invokeOnCompletion { done.countDown() } }
+        assertTrue("Open work completed", done.await(10, TimeUnit.SECONDS))
+        assertNull("No project-wide restart", status.getFileDirtyScope(target.viewProvider.document!!, target, Pass.SLOW_LINE_MARKERS))
+        assertEquals("Only a supported, still-open file needs another marker pass", symbols && !closeImmediately,
+            status.getFileDirtyScope(source.viewProvider.document!!, source, Pass.SLOW_LINE_MARKERS) != null)
     }
 
     fun testWriteDoesNotRestartPendingDocumentSymbols() {

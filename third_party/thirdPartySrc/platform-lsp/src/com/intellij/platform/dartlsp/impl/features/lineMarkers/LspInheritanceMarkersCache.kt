@@ -127,7 +127,9 @@ internal class LspInheritanceMarkersCache(private val server: LspServerImpl) : L
     return symbol.selectionRange to LspInheritanceMarker(kind, symbol.name, symbol.kind, filtered)
   }
 
-  override suspend fun onResponseReceived(file: VirtualFile) {
+  override suspend fun onResponseReceived(file: VirtualFile) = refreshMarkers(file)
+
+  internal suspend fun refreshMarkers(file: VirtualFile) {
     readAction {
       if (!isSupportedForFile(file)) return@readAction
       PsiManager.getInstance(project).findFile(file)?.let { DaemonCodeAnalyzer.getInstance(project).restart(it) }
