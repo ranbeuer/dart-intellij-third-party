@@ -4,6 +4,7 @@ package com.intellij.platform.dartlsp.impl.features.lineMarkers
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.blockingContext
 import com.intellij.openapi.util.registry.Registry
 import com.intellij.openapi.vfs.VirtualFile
@@ -104,7 +105,7 @@ internal class LspInheritanceMarkersCache(private val server: LspServerImpl) : L
   /** One failed symbol must not cancel sibling computations; cancellation must still propagate. */
   private suspend fun <T> safely(compute: suspend () -> T?): T? = try { compute() }
   catch (e: CancellationException) { throw e }
-  catch (e: com.intellij.openapi.progress.ProcessCanceledException) { throw e }
+  catch (e: ProcessCanceledException) { throw e }
   catch (e: Exception) { thisLogger().warn("LSP inheritance marker computation failed", e); null }
 
   private suspend fun methodMarker(file: VirtualFile, entry: Entry): Pair<Range, LspInheritanceMarker>? {

@@ -2083,6 +2083,7 @@ def apply_inheritance_markers_backport(base_dir):
             "562e86d820100159447d8a8ff4857124aa12e7f2f73ba6a3d5d28c0afbf0251d",
             "d0be6b8d3fa2216c625a445fddad503e17d533f8c065308effff8289adffb705",
             "cd98a6bb576c64cf0ab5e84b647f08f2d7f66b65f855773dd8fb1d030090ba20",
+            "e7d69f47a1b519d0d9d42e6886e7cb3fb415219df01636b96d14f664665eb0df",
         },
     }
     # Reject unfamiliar generated files before writing any of the marker sources.
@@ -2443,6 +2444,7 @@ package com.intellij.platform.dartlsp.impl.features.lineMarkers
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.blockingContext
 import com.intellij.openapi.util.registry.Registry
 import com.intellij.openapi.vfs.VirtualFile
@@ -2543,7 +2545,7 @@ internal class LspInheritanceMarkersCache(private val server: LspServerImpl) : L
   /** One failed symbol must not cancel sibling computations; cancellation must still propagate. */
   private suspend fun <T> safely(compute: suspend () -> T?): T? = try { compute() }
   catch (e: CancellationException) { throw e }
-  catch (e: com.intellij.openapi.progress.ProcessCanceledException) { throw e }
+  catch (e: ProcessCanceledException) { throw e }
   catch (e: Exception) { thisLogger().warn("LSP inheritance marker computation failed", e); null }
 
   private suspend fun methodMarker(file: VirtualFile, entry: Entry): Pair<Range, LspInheritanceMarker>? {
