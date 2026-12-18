@@ -16,13 +16,13 @@ import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
 import com.intellij.util.concurrency.annotations.RequiresReadLock
 import com.intellij.util.containers.MultiMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import org.eclipse.lsp4j.Range
-import java.util.Collections
 import kotlin.time.Duration
 
 /**
@@ -31,11 +31,14 @@ import kotlin.time.Duration
 internal abstract class LspHighlightingCache<T>(protected val project: Project) : LspCache {
   private val fileToCachedHighlightingsSnapshot: MutableMap<VirtualFile, CachedHighlightingsSnapshot<T>> = mutableMapOf()
   private val fileToPendingEdits: MultiMap<VirtualFile, PendingEdit> = MultiMap()
-  private val fileToPsiModCountWhenRequestSent: MutableMap<VirtualFile, Long> = Collections.synchronizedMap(mutableMapOf())
+  private val fileToStampWhenRequestSent: MutableMap<VirtualFile, Long> = mutableMapOf()
+  private val fileToInFlightRequest = mutableMapOf<VirtualFile, Pull>()
+
+  // Until the final sample, this job can follow a new stamp without cancelling and restarting its delay.
+  private class Pull(val job: Job, var settling: Boolean = true)
 
   // IJPL-255205 (e7be2e98): only markers opt into per-document pulls. Remove this split on upstream sync.
   protected open val quiescenceDelay: Duration? get() = null
-  private val fileToInFlightRequest = mutableMapOf<VirtualFile, Job>()
 
   @RequiresReadLock
   abstract fun isSupportedForFile(file: VirtualFile): Boolean
@@ -48,10 +51,7 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
     synchronized(this) {
       val highlightingsSnapshot = fileToCachedHighlightingsSnapshot[file]
 
-      if (quiescenceDelay != null) {
-        scheduleDocumentPull(file)
-      }
-      else if (highlightingsSnapshot?.stamp != PsiModificationTracker.getInstance(project).modificationCount) {
+      if (quiescenceDelay != null || highlightingsSnapshot?.stamp != PsiModificationTracker.getInstance(project).modificationCount) {
         scheduleHighlightingsUpdate(file)
       }
 
@@ -72,78 +72,113 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
   internal fun schedulePull(file: VirtualFile): Job? {
     // The open-files lock can be held by a refresh. Never acquire it under the cache monitor.
     if (project.isDisposed || !isSupportedForFile(file)) return null
-    return synchronized(this) { scheduleDocumentPull(file) }
+    return synchronized(this) { scheduleHighlightingsUpdate(file) }
   }
 
-  /** Called under the monitor so close and refresh cancel even a pull still waiting to start. */
-  private fun scheduleDocumentPull(file: VirtualFile): Job? {
-    val stamp = FileDocumentManager.getInstance().getCachedDocument(file)?.modificationStamp ?: return null
-    val snapshot = fileToCachedHighlightingsSnapshot[file]
-    if (snapshot?.stamp == stamp) return null
-    fileToInFlightRequest[file]?.let { return it }
-    val wait = if (snapshot == null) Duration.ZERO else requireNotNull(quiescenceDelay)
-    val request = LspCoroutineScopeService.getInstance(project).cs.launch {
+  /** Called under the cache monitor for document pulls. Own the job even while it is settling. */
+  private fun scheduleHighlightingsUpdate(file: VirtualFile): Job? {
+    val perDocument = quiescenceDelay != null
+    val firstPull = if (perDocument) {
+      val previous = fileToInFlightRequest[file]
+      val snapshot = fileToCachedHighlightingsSnapshot[file]
+      val stamp = FileDocumentManager.getInstance().getCachedDocument(file)?.modificationStamp ?: return null
+      if (snapshot?.stamp == stamp) return null
+      // Reserve this stamp under the same monitor as the lazy job. Only a new stamp can supersede a send.
+      if (fileToStampWhenRequestSent.put(file, stamp) == stamp) return previous?.job
+      if (previous?.settling == true) return previous.job
+      snapshot == null && previous == null
+    }
+    else false
+
+    val start = if (perDocument) CoroutineStart.LAZY else CoroutineStart.DEFAULT
+    val request = LspCoroutineScopeService.getInstance(project).cs.launch(start = start) {
+      val stamp = if (perDocument) settleRequestStamp(file, firstPull, coroutineContext.job) ?: return@launch
+                  else PsiModificationTracker.getInstance(project).modificationCount
+      if (!perDocument) synchronized(this@LspHighlightingCache) {
+        if (fileToStampWhenRequestSent.put(file, stamp) == stamp) return@launch
+      }
+
       try {
-        delay(wait)
-        val currentStamp = readAction {
-          if (project.isDisposed || !isSupportedForFile(file)) return@readAction null
-          FileDocumentManager.getInstance().getCachedDocument(file)?.modificationStamp
-        } ?: return@launch
         val items = sendRequest(file) ?: return@launch
-        if (acceptResponse(file, currentStamp, items, coroutineContext.job)) onResponseReceived(file)
+        responseReceived(file, stamp, items, if (perDocument) coroutineContext.job else null)
       }
       catch (e: Exception) {
-        if (e is CancellationException || e is ControlFlowException) throw e
+        if (!perDocument || e is CancellationException || e is ControlFlowException) throw e
         thisLogger().warn("LSP highlighting request failed for ${file.name}", e)
       }
     }
-    fileToInFlightRequest[file] = request
-    request.invokeOnCompletion { synchronized(this) { fileToInFlightRequest.remove(file, request) } }
+    if (perDocument) {
+      // Register before dispatch, rather than after settling as in e7be2e98: close must cancel both phases.
+      val pull = Pull(request)
+      fileToInFlightRequest.put(file, pull)?.job?.cancel()
+      request.invokeOnCompletion {
+        synchronized(this) {
+          // A newer request (possibly at the same stamp after a refresh) must retain both entries.
+          if (fileToInFlightRequest.remove(file, pull)) fileToStampWhenRequestSent.remove(file)
+        }
+      }
+      request.start()
+    }
     return request
   }
 
-  private suspend fun acceptResponse(file: VirtualFile, stamp: Long, items: List<Pair<Range, T>>, job: Job): Boolean = readAction {
-    val document = FileDocumentManager.getInstance().getCachedDocument(file) ?: return@readAction false
-    if (document.modificationStamp != stamp) return@readAction false
-    val highlightings = buildHighlightings(document, items)
-    synchronized(this) {
-      // A refresh can supersede a job at the very same stamp.
-      job.ensureActive()
-      if (fileToInFlightRequest[file] !== job) return@synchronized false
-      applyServerHighlightings(file, stamp, highlightings)
-      true
+  /**
+   * Reads this document's modification stamp and, except for the first pull, waits until the document
+   * is stable across one full [quiescenceDelay].
+   */
+  private suspend fun settleRequestStamp(file: VirtualFile, firstPull: Boolean, job: Job): Long? {
+    var stamp = readAction { readDocModStamp(file) } ?: return null
+    val quiescence = checkNotNull(quiescenceDelay) { "Document pulls require a quiescence delay" }
+    while (true) {
+      val previousStamp = stamp
+      if (quiescence > Duration.ZERO && !firstPull) delay(quiescence)
+      // Even the first pull must revalidate. An edit must either precede this sample or see a registered send.
+      stamp = readAction {
+        val current = readDocModStamp(file) ?: return@readAction null
+        if (current == previousStamp) synchronized(this) {
+          job.ensureActive()
+          val pull = fileToInFlightRequest[file] ?: return@readAction null
+          if (pull.job !== job || fileToCachedHighlightingsSnapshot[file]?.stamp == current) return@readAction null
+          fileToStampWhenRequestSent[file] = current
+          pull.settling = false
+        }
+        current
+      } ?: return null
+      if (stamp == previousStamp) break
     }
+    return stamp
   }
 
-  private fun scheduleHighlightingsUpdate(file: VirtualFile) {
-    LspCoroutineScopeService.getInstance(project).cs.launch {
-      val psiModCount = PsiModificationTracker.getInstance(project).modificationCount
-      val previousModCount = fileToPsiModCountWhenRequestSent.put(file, psiModCount)
-      if (psiModCount == previousModCount) return@launch // the same request has been already sent
-
-      val infosFromServer = sendRequest(file) ?: return@launch
-      responseReceived(file, psiModCount, infosFromServer)
-    }
+  @RequiresReadLock
+  private fun readDocModStamp(file: VirtualFile): Long? {
+    if (project.isDisposed || !isSupportedForFile(file)) return null
+    return FileDocumentManager.getInstance().getDocument(file)?.modificationStamp
   }
 
   protected abstract suspend fun sendRequest(file: VirtualFile): List<Pair<Range, T>>?
 
-  /**
-   * @param psiModCount `PsiModificationTracker.modificationCount` at the moment of sending the request to the server
-   */
-  private suspend fun responseReceived(file: VirtualFile, psiModCount: Long, infosFromServer: List<Pair<Range, T>>) {
+  private suspend fun responseReceived(file: VirtualFile, stamp: Long, items: List<Pair<Range, T>>, job: Job?) {
     val highlightings = readAction {
-      if (psiModCount != PsiModificationTracker.getInstance(project).modificationCount) {
+      if (job == null && stamp != PsiModificationTracker.getInstance(project).modificationCount) {
         scheduleHighlightingsUpdate(file)
         return@readAction null
       }
 
       val document = FileDocumentManager.getInstance().getDocument(file) ?: return@readAction null
-      buildHighlightings(document, infosFromServer)
-    }
-    if (highlightings == null) return
+      if (job != null && document.modificationStamp != stamp) {
+        // This document changed while the request was in flight, so the response ranges are stale.
+        synchronized(this) {
+          if (fileToInFlightRequest[file]?.job === job && job.isActive) scheduleHighlightingsUpdate(file)
+        }
+        return@readAction null
+      }
+      val result = buildHighlightings(document, items)
+      // Commit document pulls under the same read action as the stamp check, even for stamp-only changes.
+      if (job != null && !applyServerHighlightings(file, stamp, result, job)) return@readAction null
+      result
+    } ?: return
 
-    applyServerHighlightings(file, psiModCount, highlightings)
+    if (job == null) applyServerHighlightings(file, stamp, highlightings)
     onResponseReceived(file)
   }
 
@@ -156,12 +191,19 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
     return result
   }
 
-  protected fun applyServerHighlightings(file: VirtualFile, psiModCount: Long, highlightings: List<LspCachedHighlighting<T>>) {
-    synchronized(this) {
-      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(psiModCount, highlightings)
-      fileToPendingEdits.remove(file)
-      fileToPsiModCountWhenRequestSent.remove(file)
-    }
+  protected fun applyServerHighlightings(
+    file: VirtualFile,
+    stamp: Long,
+    highlightings: List<LspCachedHighlighting<T>>,
+    job: Job? = null,
+  ): Boolean = synchronized(this) {
+    // A forced refresh may have cancelled this request after the last suspension point.
+    job?.ensureActive()
+    if (job != null && fileToInFlightRequest[file]?.job !== job) return false
+    fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(stamp, highlightings)
+    fileToPendingEdits.remove(file)
+    if (job == null) fileToStampWhenRequestSent.remove(file)
+    true
   }
 
   /**
@@ -171,14 +213,19 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
   protected abstract suspend fun onResponseReceived(file: VirtualFile)
 
   internal fun fileEdited(file: VirtualFile, e: DocumentEvent) = synchronized(this) {
-    // Undo can restore the original stamp. Invalidate even an empty snapshot and restart a settling pull.
-    val running = fileToInFlightRequest.containsKey(file)
-    if (running || (fileToCachedHighlightingsSnapshot.containsKey(file) && quiescenceDelay != null)) {
-      forceFullRepull(file)
-      if (running) scheduleDocumentPull(file)
-    }
-    if (!fileToCachedHighlightingsSnapshot[file]?.cachedHighlightings.isNullOrEmpty()) {
+    val snapshot = fileToCachedHighlightingsSnapshot[file]
+    if (!snapshot?.cachedHighlightings.isNullOrEmpty()) {
       fileToPendingEdits.putValue(file, PendingEdit(e.offset, e.oldLength, e.newLength))
+    }
+    if (quiescenceDelay == null) return@synchronized
+
+    // Undo can restore the original stamp. Supersede a sent request, but let a settling job sample again.
+    if (fileToInFlightRequest[file]?.settling == false) {
+      forceFullRepull(file)
+      scheduleHighlightingsUpdate(file)
+    }
+    else if (snapshot != null && snapshot.stamp != STALE_DOC_MOD_STAMP) {
+      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(STALE_DOC_MOD_STAMP, snapshot.cachedHighlightings)
     }
   }
 
@@ -193,10 +240,10 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
   override fun clearCache() = synchronized(this) {
     fileToCachedHighlightingsSnapshot.clear()
     fileToPendingEdits.clear()
-    fileToPsiModCountWhenRequestSent.clear()
+    fileToStampWhenRequestSent.clear()
     val requests = fileToInFlightRequest.values.toList()
     fileToInFlightRequest.clear()
-    requests.forEach { it.cancel() }
+    requests.forEach { it.job.cancel() }
     clearAdditionalCache()
   }
 
@@ -204,7 +251,8 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
   protected open fun clearAdditionalCache(file: VirtualFile) {}
 
   internal fun fileClosed(file: VirtualFile) = synchronized(this) {
-    fileToInFlightRequest.remove(file)?.cancel()
+    fileToInFlightRequest.remove(file)?.job?.cancel()
+    fileToStampWhenRequestSent.remove(file)
     fileToCachedHighlightingsSnapshot.remove(file)
     fileToPendingEdits.remove(file)
     clearAdditionalCache(file)
@@ -212,13 +260,18 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
 
   internal fun forceFullRepull(file: VirtualFile, discardResults: Boolean = false) = synchronized(this) {
     val running = fileToInFlightRequest.remove(file)
-    running?.cancel()
+    running?.job?.cancel()
+    fileToStampWhenRequestSent.remove(file)
     val snapshot = fileToCachedHighlightingsSnapshot[file]
     if (snapshot != null || running != null) {
       if (discardResults) fileToPendingEdits.remove(file)
       val retained = if (discardResults) emptyList() else snapshot?.cachedHighlightings.orEmpty()
-      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(-1L, retained)
+      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(STALE_DOC_MOD_STAMP, retained)
     }
+  }
+
+  private companion object {
+    const val STALE_DOC_MOD_STAMP: Long = -1L
   }
 
   private class CachedHighlightingsSnapshot<T>(
