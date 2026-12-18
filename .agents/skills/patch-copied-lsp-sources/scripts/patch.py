@@ -2068,6 +2068,7 @@ def apply_inheritance_markers_backport(base_dir):
     import hashlib
     previous_marker_hashes = {
         "impl/features/lineMarkers/LspInheritanceLineMarkerProvider.kt": {
+            "5a796517e5791761d8dc6a78f5dbf0f741d9aabd8ddba2369b6b5fc25c4bce45",
             "d1ff2d1f3e5a81c6855b3ad93a2afe7b2a779c41612e98201fefb8f91b3e201a",
             "e98f31e5d74594febde80d50243ffac0a64f1f92dc78d1b7a87cf2eec4e2ddaf",
             "c09ac5fb7da48dfc420a75a4cb00a2661a7a2d958df6bdc63e2f61ab3f805b8b",
@@ -2135,7 +2136,10 @@ def apply_inheritance_markers_backport(base_dir):
     # legacy request body also occurs inside the old opt-in branch and is not a unique upgrade anchor.
     with open(os.path.join(platform, cache), encoding="utf-8") as f:
         cache_text = f.read()
-    upgrading = hashlib.sha256(cache_text.encode("utf-8")).hexdigest() == "2c1867c8a790241b5b2e28726bb2673b44129cbbb285ddc7501a0ca58bb48dfe"
+    upgrading = hashlib.sha256(cache_text.encode("utf-8")).hexdigest() in {
+        "2c1867c8a790241b5b2e28726bb2673b44129cbbb285ddc7501a0ca58bb48dfe",
+        "77356c8df58b9c42fcf5500387b5893b751a76a7635bcdd092af6db6347c2ec1",
+    }
 
     def previous_block(start, end):
         offset = cache_text.index(start)
@@ -2184,10 +2188,7 @@ def apply_inheritance_markers_backport(base_dir):
 
     var pull: Job? = null
     val result = synchronized(this) {
-      if (cancellablePull && !isSupportedForFile(file)) {
-        fileClosed(file)
-        return emptyList()
-      }
+      if (cancellablePull && !isSupportedForFile(file)) return emptyList()
       val highlightingsSnapshot = fileToCachedHighlightingsSnapshot[file]
 
       val generation = PsiModificationTracker.getInstance(project).modificationCount
@@ -2664,8 +2665,8 @@ class LspInheritanceLineMarkerProvider : LineMarkerProviderDescriptor(), DumbAwa
     val servers = openServers(psiFile.project, file)
     val owners = LspInheritanceMarkerKind.entries.associateWith { owner(servers, file, it) }
     for (server in servers) {
+      if (server !in owners.values) continue
       val cache = server.highlightingCacheRegistry.inheritanceMarkersCache
-      if (server !in owners.values && cache.isSupportedForFile(file)) continue
       for (cached in cache.getHighlightings(file)) {
         ProgressManager.checkCanceled()
         if (owners[cached.highlightingInfo.kind] !== server) continue

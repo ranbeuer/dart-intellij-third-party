@@ -121,6 +121,59 @@ class LspHighlightingCacheTest : BasePlatformTestCase() {
         assertEquals(1, published)
     }
 
+    fun testUnsupportedReadPreservesMarkerSnapshot() {
+        val cache = Cache(true)
+        cache.pull()
+        drain()
+        finishResponse("cached")
+        supported = false
+        assertTrue(cache.pull().isEmpty())
+        supported = true
+        assertEquals(listOf("cached"), cache.pull())
+        assertTrue(queue.isEmpty())
+        assertEquals(1, published)
+    }
+
+    fun testUnsupportedReadLeavesMarkerPullRunning() {
+        val cache = Cache(true)
+        cache.pull()
+        val pull = queue.single().first
+        drain()
+        supported = false
+        assertTrue(cache.pull().isEmpty())
+        assertTrue(pull.isActive)
+        supported = true
+        cache.pull()
+        assertTrue(queue.isEmpty())
+        finishResponse("current")
+        assertEquals(listOf("current"), cache.pull())
+        assertEquals(1, published)
+    }
+
+    fun testCloseCancelsRunningMarkerPull() = checkRunningPullCancellation { fileClosed(file) }
+
+    fun testClearCancelsRunningMarkerPull() = checkRunningPullCancellation { clearCache() }
+
+    private fun checkRunningPullCancellation(close: Cache.() -> Unit) {
+        val cache = Cache(true)
+        cache.pull()
+        drain()
+        finishResponse("cached")
+        advanceGeneration()
+        assertEquals(listOf("cached"), cache.pull())
+        val pull = queue.single().first
+        drain()
+        assertEquals(2, replies.size)
+        cache.close()
+        assertTrue(pull.isCancelled)
+        replies.last().complete("obsolete")
+        drain()
+        assertEquals(1, published)
+        assertTrue(cache.pull().isEmpty())
+        drain()
+        assertEquals(3, replies.size)
+    }
+
     fun testCloseAndClearInvalidateQueuedPulls() {
         val cache = Cache(true)
         cache.pull()

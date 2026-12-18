@@ -63,8 +63,8 @@ class LspInheritanceLineMarkerProvider : LineMarkerProviderDescriptor(), DumbAwa
     val servers = openServers(psiFile.project, file)
     val owners = LspInheritanceMarkerKind.entries.associateWith { owner(servers, file, it) }
     for (server in servers) {
+      if (server !in owners.values) continue
       val cache = server.highlightingCacheRegistry.inheritanceMarkersCache
-      if (server !in owners.values && cache.isSupportedForFile(file)) continue
       for (cached in cache.getHighlightings(file)) {
         ProgressManager.checkCanceled()
         if (owners[cached.highlightingInfo.kind] !== server) continue

@@ -44,10 +44,7 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
 
     var pull: Job? = null
     val result = synchronized(this) {
-      if (cancellablePull && !isSupportedForFile(file)) {
-        fileClosed(file)
-        return emptyList()
-      }
+      if (cancellablePull && !isSupportedForFile(file)) return emptyList()
       val highlightingsSnapshot = fileToCachedHighlightingsSnapshot[file]
 
       val generation = PsiModificationTracker.getInstance(project).modificationCount
