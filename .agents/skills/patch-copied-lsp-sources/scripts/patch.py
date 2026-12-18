@@ -2064,29 +2064,6 @@ def apply_inheritance_markers_backport(base_dir):
             raise RuntimeError(f"IJPL-255205 markers: unexpected anchor in {relative}")
         write(relative, content.replace(old, new))
 
-    # Accept only exact prior marker templates (universal newlines normalize CRLF before hashing).
-    import hashlib
-    previous_marker_hashes = {
-        "impl/features/lineMarkers/LspInheritanceLineMarkerProvider.kt": {
-            "5a796517e5791761d8dc6a78f5dbf0f741d9aabd8ddba2369b6b5fc25c4bce45",
-            "d1ff2d1f3e5a81c6855b3ad93a2afe7b2a779c41612e98201fefb8f91b3e201a",
-            "e98f31e5d74594febde80d50243ffac0a64f1f92dc78d1b7a87cf2eec4e2ddaf",
-            "c09ac5fb7da48dfc420a75a4cb00a2661a7a2d958df6bdc63e2f61ab3f805b8b",
-        },
-        "impl/features/lineMarkers/LspInheritanceMarkersRequests.kt": {
-            "ef4890b9d3e5a8abccdaa83c7550c5e1903cba07b7d95d37965a044ffae8f548",
-            "1b4618533193f514b8674ad0c045fdc30190bd5f610d02dd64cb31007520990e",
-        },
-        "api/customization/LspInheritanceMarkersCustomizer.kt": {
-            "59e60223e6a4408df0d0e970932575f3b7bcb5a0996257a33eae4ac322c47ea2",
-        },
-        "impl/features/lineMarkers/LspInheritanceMarkersCache.kt": {
-            "562e86d820100159447d8a8ff4857124aa12e7f2f73ba6a3d5d28c0afbf0251d",
-            "d0be6b8d3fa2216c625a445fddad503e17d533f8c065308effff8289adffb705",
-            "cd98a6bb576c64cf0ab5e84b647f08f2d7f66b65f855773dd8fb1d030090ba20",
-            "e7d69f47a1b519d0d9d42e6886e7cb3fb415219df01636b96d14f664665eb0df",
-        },
-    }
     # Reject unfamiliar generated files before writing any of the marker sources.
     for relative, body in INHERITANCE_SOURCES.items():
         path = os.path.join(platform, source + relative)
@@ -2095,9 +2072,7 @@ def apply_inheritance_markers_backport(base_dir):
                 existing = f.read()
             if existing == body:
                 continue
-            digest = hashlib.sha256(existing.encode("utf-8")).hexdigest()
-            if digest not in previous_marker_hashes.get(relative, set()):
-                raise RuntimeError(f"IJPL-255205: unexpected contents in {relative}; review step #19 before refreshing")
+            raise RuntimeError(f"IJPL-255205: unexpected contents in {relative}; review step #19 before refreshing")
     for relative, body in INHERITANCE_SOURCES.items():
         write(source + relative, body)
     patch(source + "api/customization/LspCustomization.kt",
@@ -2109,13 +2084,7 @@ def apply_inheritance_markers_backport(base_dir):
     patch(registry, color_import, f"{color_import}\nimport {marker_class}")
     code_lens = "  internal val codeLensCache = register(LspCodeLensCache(lspServer))"
     registration = "  internal val inheritanceMarkersCache = register(LspInheritanceMarkersCache(lspServer))"
-    previous = f"  internal val inheritanceMarkersCache = register({marker_class}(lspServer))"
-    with open(os.path.join(platform, registry), encoding="utf-8") as f:
-        previously_patched = previous in f.read()
-    if previously_patched:
-        patch(registry, previous, registration)
-    else:
-        patch(registry, code_lens, f"{code_lens}\n{registration}")
+    patch(registry, f"{code_lens}\n\n", f"{code_lens}\n{registration}\n\n")
     patch(source + "impl/LspServerImpl.kt",
           "  private val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)",
           "  internal val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)")
@@ -2132,22 +2101,9 @@ def apply_inheritance_markers_backport(base_dir):
           '    <!-- IJPL-255205 (189eef3b): remove after upstream sync includes downward markers. -->\n    <codeInsight.lineMarkerProvider language="" implementationClass="com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider"/>\n    <registryKey key="dart.lsp.inheritance.markers.max.symbols" defaultValue="200" description="Maximum inheritance marker candidates per file"/>\n    <registryKey key="dart.lsp.inheritance.markers.quiescence.ms" defaultValue="1000" description="Inheritance marker request debounce"/>\n\n    <highlightingPassFactory implementation="com.intellij.platform.dartlsp.impl.features.highlighting.LspHighlightingPassFactory"/>')
     # Preserve the nullable-result/PSI-count contract for every existing cache. Lifecycle is opt-in.
     cache = source + "impl/features/highlightingCommon/LspHighlightingCache.kt"
-    # Accept the previous generated cache only by its exact normalized digest. In particular, the
-    # legacy request body also occurs inside the old opt-in branch and is not a unique upgrade anchor.
-    with open(os.path.join(platform, cache), encoding="utf-8") as f:
-        cache_text = f.read()
-    upgrading = hashlib.sha256(cache_text.encode("utf-8")).hexdigest() in {
-        "2c1867c8a790241b5b2e28726bb2673b44129cbbb285ddc7501a0ca58bb48dfe",
-        "77356c8df58b9c42fcf5500387b5893b751a76a7635bcdd092af6db6347c2ec1",
-    }
-
-    def previous_block(start, end):
-        offset = cache_text.index(start)
-        return cache_text[offset:cache_text.index(end, offset)].rstrip()
-
-    imports = "import kotlinx.coroutines.launch\nimport kotlinx.coroutines.Job\nimport kotlinx.coroutines.currentCoroutineContext\nimport kotlinx.coroutines.job\nimport kotlinx.coroutines.ensureActive"
-    patch(cache, imports if "import kotlinx.coroutines.Job" in cache_text else "import kotlinx.coroutines.launch",
-          imports.replace("import kotlinx.coroutines.Job", "import kotlinx.coroutines.CoroutineStart\nimport kotlinx.coroutines.Job"))
+    patch(cache, "import kotlinx.coroutines.launch",
+          "import kotlinx.coroutines.launch\nimport kotlinx.coroutines.CoroutineStart\nimport kotlinx.coroutines.Job\n"
+          "import kotlinx.coroutines.currentCoroutineContext\nimport kotlinx.coroutines.job\nimport kotlinx.coroutines.ensureActive")
     patch(cache, "  @RequiresReadLock\n  abstract fun isSupportedForFile", "  // IJPL-255205: opt-in marker lifecycle only; remove after upstream cache sync.\n  protected open val cancellablePull: Boolean = false\n  private val inFlight = mutableMapOf<VirtualFile, Job>()\n\n  @RequiresReadLock\n  abstract fun isSupportedForFile")
     original_pull = '''  internal fun getHighlightings(file: VirtualFile): List<LspCachedHighlighting<T>> {
     if (!isSupportedForFile(file)) return emptyList()
@@ -2182,7 +2138,7 @@ def apply_inheritance_markers_backport(base_dir):
       responseReceived(file, psiModCount, infosFromServer)
     }
   }'''
-    patch(cache, previous_block("  internal fun getHighlightings", "  protected abstract suspend fun sendRequest") if upgrading else original_pull,
+    patch(cache, original_pull,
           '''  internal fun getHighlightings(file: VirtualFile): List<LspCachedHighlighting<T>> {
     if (!cancellablePull && !isSupportedForFile(file)) return emptyList()
 
@@ -2290,13 +2246,9 @@ def apply_inheritance_markers_backport(base_dir):
       onResponseReceived(file)
       return
     }'''
-    if upgrading:
-        patch(cache, previous_block("    if (cancellablePull) {\n      val job", "    val highlightings = readAction"), marker_response)
-    else:
-        patch(cache, legacy_response, legacy_response.replace("    val highlightings = readAction {",
-                                                              marker_response + "\n\n    val highlightings = readAction {"))
-    patch(cache, previous_block("  internal fun fileClosed", "    fileToCachedHighlightingsSnapshot.clear()") if upgrading
-          else "  override fun clearCache() = synchronized(this) {",
+    patch(cache, legacy_response, legacy_response.replace("    val highlightings = readAction {",
+                                                          marker_response + "\n\n    val highlightings = readAction {"))
+    patch(cache, "  override fun clearCache() = synchronized(this) {",
           '''  internal fun fileClosed(file: VirtualFile) = synchronized(this) {
     inFlight.remove(file)?.cancel()
     fileToCachedHighlightingsSnapshot.remove(file)
