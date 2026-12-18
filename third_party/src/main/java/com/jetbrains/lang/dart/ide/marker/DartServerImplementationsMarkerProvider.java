@@ -69,8 +69,7 @@ public final class DartServerImplementationsMarkerProvider implements LineMarker
     return null;
   }
 
-    /** @deprecated Legacy downward fallback only; remove once no fallback consumers remain. */
-    @Deprecated
+    // Legacy downward fallback; remove once LSP fully replaces DAS (#404).
     private static @NotNull LineMarkerInfo createMarkerClass(final @NotNull DartComponentName name) {
         final VirtualFile file = name.getContainingFile().getVirtualFile();
         PsiElement anchor = PsiTreeUtil.getDeepestFirst(name);
@@ -105,8 +104,7 @@ public final class DartServerImplementationsMarkerProvider implements LineMarker
     }
 
 
-    /** @deprecated Legacy downward fallback only; remove once no fallback consumers remain. */
-    @Deprecated
+    // Legacy downward fallback; remove once LSP fully replaces DAS (#404).
     private static @NotNull LineMarkerInfo createMarkerMember(final @NotNull DartComponentName name) {
         final VirtualFile file = name.getContainingFile().getVirtualFile();
         PsiElement anchor = PsiTreeUtil.getDeepestFirst(name);
