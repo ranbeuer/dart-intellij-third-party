@@ -10,6 +10,8 @@ import com.intellij.injected.editor.VirtualFileWindow
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.readAction
+import com.intellij.openapi.diagnostic.ControlFlowException
+import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.editor.markup.GutterIconRenderer
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
@@ -25,6 +27,7 @@ import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
 import com.intellij.platform.dartlsp.impl.LspCoroutineScopeService
 import com.intellij.platform.dartlsp.util.navigateOrShowPopup
 import com.intellij.psi.PsiElement
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -108,12 +111,20 @@ internal class LspInheritanceMarkerNavigationHandler(
           }
         }
         val fresh = position?.let {
-          when (marker.kind) {
-            LspInheritanceMarkerKind.IMPLEMENTED_METHOD, LspInheritanceMarkerKind.OVERRIDDEN_METHOD -> server.requestImplementationTargets(file, it)
-            else -> server.requestSubtypeTargets(file, it)
-          }?.let { targets -> server.withoutSelf(file, it, targets) }
+          val targets = try {
+            when (marker.kind) {
+              LspInheritanceMarkerKind.IMPLEMENTED_METHOD, LspInheritanceMarkerKind.OVERRIDDEN_METHOD -> server.requestImplementationTargets(file, it)
+              else -> server.requestSubtypeTargets(file, it)
+            }
+          }
+          catch (failure: Exception) {
+            if (failure is CancellationException || failure is ControlFlowException) throw failure
+            thisLogger().warn("LSP inheritance marker refresh failed", failure)
+            null
+          }
+          targets?.let { locations -> server.withoutSelf(file, it, locations) }
         }
-        fresh?.takeIf { it.isNotEmpty() } ?: marker.targets
+        fresh ?: marker.targets
       }
       withContext(Dispatchers.EDT) {
         if (server.highlightingCacheRegistry.inheritanceMarkersCache.supportsMarkerKind(file, marker.kind)) {

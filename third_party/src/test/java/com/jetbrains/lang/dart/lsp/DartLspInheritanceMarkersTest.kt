@@ -21,6 +21,7 @@ import com.intellij.platform.dartlsp.api.LspCommunicationChannel
 import com.intellij.platform.dartlsp.api.LspServerDescriptor
 import com.intellij.platform.dartlsp.api.LspServerManager
 import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
+import com.intellij.platform.dartlsp.impl.LspCoroutineScopeService
 import com.intellij.platform.dartlsp.impl.LspServerImpl
 import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
 import com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider
@@ -38,7 +39,9 @@ import com.jetbrains.lang.dart.util.DartTestUtils
 import kotlinx.coroutines.job
 import org.eclipse.lsp4j.*
 import org.eclipse.lsp4j.jsonrpc.Launcher
+import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
 import org.eclipse.lsp4j.jsonrpc.messages.Either
+import org.eclipse.lsp4j.jsonrpc.messages.ResponseError
 import org.eclipse.lsp4j.services.LanguageClient
 import org.eclipse.lsp4j.services.TextDocumentService
 import org.eclipse.lsp4j.services.WorkspaceService
@@ -135,6 +138,67 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
             legacyAt(myFixture.file.text.indexOf("method")))
     }
 
+    fun testSubtypeRefreshErrorNavigatesToCachedTarget() {
+        val failRefresh = CompletableFuture<Unit>()
+        withEndpoint(symbols = true, subtypeResponse = { target ->
+            if (failRefresh.isDone) {
+                CompletableFuture.failedFuture(ResponseErrorException(ResponseError(-32603, "Unavailable", null)))
+            } else {
+                val selection = Range(Position(1, 6), Position(1, 14))
+                CompletableFuture.completedFuture(listOf(TypeHierarchyItem("Concrete", SymbolKind.Class, target.url, selection, selection)))
+            }
+        }) { requests ->
+            val marker = awaitMarker(6, "Base")
+            assertEquals(1, requests.get())
+            failRefresh.complete(Unit)
+            navigate(marker, myFixture.findFileInTempDir("target.dart")!!, "import 'source.dart';\nclass ".length)
+            assertEquals("The click must refresh subtypes", 2, requests.get())
+        }
+    }
+
+    fun testEmptySubtypeRefreshDoesNotNavigate() = checkEmptyHierarchyRefresh(emptyPrepare = false)
+
+    fun testEmptyPrepareRefreshDoesNotNavigate() = checkEmptyHierarchyRefresh(emptyPrepare = true)
+
+    private fun checkEmptyHierarchyRefresh(emptyPrepare: Boolean) {
+        val prepares = AtomicInteger()
+        withEndpoint(symbols = true, prepareEmpty = { prepares.incrementAndGet() > 1 && emptyPrepare }, subtypeResponse = { target ->
+            val selection = Range(Position(1, 6), Position(1, 14))
+            val concrete = TypeHierarchyItem("Concrete", SymbolKind.Class, target.url, selection, selection)
+            CompletableFuture.completedFuture(if (prepares.get() == 1) listOf(concrete) else emptyList())
+        }) { requests ->
+            val marker = awaitMarker(6, "Base")
+            assertEquals(1, prepares.get())
+            assertEquals(1, requests.get())
+            assertClickStaysPut(marker)
+            assertEquals(2, prepares.get())
+            assertEquals(if (emptyPrepare) 1 else 2, requests.get())
+        }
+    }
+
+    fun testEmptyImplementationRefreshDoesNotNavigate() {
+        val implementation = PendingRequest().apply { complete() }
+        withEndpoint(symbols = true, pendingImplementation = implementation, implementationEmpty = { implementation.calls.get() > 0 }) {
+            val marker = awaitMarker(myFixture.file.text.indexOf("method"), "method")
+            assertEquals(1, implementation.calls.get())
+            assertClickStaysPut(marker)
+            assertEquals(2, implementation.calls.get())
+        }
+    }
+
+    fun testEmptyPreparePullOmitsClassMarker() {
+        val prepares = AtomicInteger()
+        withEndpoint(symbols = true, pendingImplementation = PendingRequest().apply { complete() },
+                     prepareEmpty = { prepares.incrementAndGet(); true }) { requests ->
+            // The member marker confirms the whole snapshot has been published.
+            awaitMarker(myFixture.file.text.indexOf("method"), "method")
+            assertEquals(1, prepares.get())
+            assertEquals(0, requests.get())
+            assertFalse(collectMarkers().any { it.startOffset == 6 })
+            assertNull(legacyAt(6))
+        }
+    }
+
     fun testOpenReschedulesMissedMarkerPassForSourceOnly() = checkOpening(symbols = true)
 
     fun testUnsupportedOpenDoesNotRescheduleMarkerPass() = checkOpening(symbols = false)
@@ -216,10 +280,13 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         symbols: Boolean,
         pendingSymbols: PendingRequest? = null,
         pendingImplementation: PendingRequest? = null,
+        prepareEmpty: () -> Boolean = { false },
+        implementationEmpty: () -> Boolean = { false },
+        subtypeResponse: (VirtualFile) -> CompletableFuture<List<TypeHierarchyItem>> = { CompletableFuture.completedFuture(emptyList()) },
         check: (AtomicInteger) -> Unit,
     ) {
         DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
-        configure("class Base { void method() {} }", "class Concrete extends Base { void method() {} }")
+        val (target, _) = configure("class Base { void method() {} }", "class Concrete extends Base { void method() {} }")
         val memberOffset = myFixture.file.text.indexOf("method")
         PlatformTestUtil.waitWithEventsDispatching("Legacy class and member markers available before switching servers", {
             legacyAt(6) != null && legacyAt(memberOffset) != null
@@ -240,7 +307,11 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
                     override val lspCommunicationChannel = LspCommunicationChannel.Socket(listener.localPort, startProcess = false)
                     override fun isSupportedFile(file: VirtualFile) = file == source
                     override fun getFileUri(file: VirtualFile) = file.url
-                    override fun findFileByUri(fileUri: String) = source.takeIf { fileUri == source.url }
+                    override fun findFileByUri(fileUri: String) = when (fileUri) {
+                        source.url -> source
+                        target.url -> target
+                        else -> null
+                    }
                 })
                 PlatformTestUtil.waitWithEventsDispatching("Marker test socket connected", { accepted.isDone }, 10)
                 accepted.get().use { socket ->
@@ -262,14 +333,15 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
                             return pendingSymbols?.reply(result) ?: CompletableFuture.completedFuture(result)
                         }
                         override fun implementation(params: ImplementationParams): CompletableFuture<Either<List<Location>, List<LocationLink>>> {
-                            val result = Either.forLeft<List<Location>, List<LocationLink>>(listOf(Location(source.url, nameRange)))
+                            val locations = if (implementationEmpty()) emptyList() else listOf(Location(source.url, nameRange))
+                            val result = Either.forLeft<List<Location>, List<LocationLink>>(locations)
                             return checkNotNull(pendingImplementation).reply(result)
                         }
                         override fun prepareTypeHierarchy(params: TypeHierarchyPrepareParams) = CompletableFuture.completedFuture(
-                            listOf(TypeHierarchyItem("Base", SymbolKind.Class, source.url, declaration, nameRange)))
+                            if (prepareEmpty()) emptyList() else listOf(TypeHierarchyItem("Base", SymbolKind.Class, source.url, declaration, nameRange)))
                         override fun typeHierarchySubtypes(params: TypeHierarchySubtypesParams): CompletableFuture<List<TypeHierarchyItem>> {
                             requests.incrementAndGet()
-                            return CompletableFuture.completedFuture(emptyList())
+                            return subtypeResponse(target)
                         }
                         override fun shutdown() = CompletableFuture.completedFuture<Any>(null)
                         override fun exit() {}
@@ -416,10 +488,30 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         return markers.single().also { assertEquals(offset + anchor.length, it.endOffset) }
     }
 
-    private fun navigate(marker: LineMarkerInfo<*>, target: VirtualFile, offset: Int) {
+    private fun assertClickStaysPut(marker: LineMarkerInfo<*>) {
+        val editors = FileEditorManager.getInstance(project)
+        val editor = myFixture.editor
+        assertSame(editor, editors.selectedTextEditor)
+        val offset = editor.caretModel.offset
+        val scope = LspCoroutineScopeService.getInstance(project).cs.coroutineContext.job
+        val before = scope.children.toSet()
+        click(marker)
+        // Navigation runs on the EDT inside this job, so completion includes the navigation decision.
+        val navigation = scope.children.single { it !in before }
+        PlatformTestUtil.waitWithEventsDispatching("Click refresh completed", { navigation.isCompleted }, 10)
+        assertFalse(navigation.isCancelled)
+        assertSame(editor, editors.selectedTextEditor)
+        assertEquals(offset, editor.caretModel.offset)
+    }
+
+    private fun click(marker: LineMarkerInfo<*>) {
         @Suppress("UNCHECKED_CAST")
         marker as LineMarkerInfo<PsiElement>
         marker.navigationHandler!!.navigate(null, marker.element)
+    }
+
+    private fun navigate(marker: LineMarkerInfo<*>, target: VirtualFile, offset: Int) {
+        click(marker)
         PlatformTestUtil.waitWithEventsDispatching("Exact gutter destination", {
             val editors = FileEditorManager.getInstance(project)
             editors.selectedFiles.contains(target) && editors.selectedTextEditor?.caretModel?.offset == offset

@@ -47,7 +47,7 @@ internal suspend fun LspServerImpl.requestSubtypeTargets(file: VirtualFile, posi
   } ?: return null
   val items = sendRequest { it.textDocumentService.prepareTypeHierarchy(TypeHierarchyPrepareParams(docPos.document.id, docPos.position)) }
               ?: return null
-  val item = items.firstOrNull() ?: return null
+  val item = items.firstOrNull() ?: return emptyList()
   val subtypes = sendRequest { it.textDocumentService.typeHierarchySubtypes(TypeHierarchySubtypesParams(item)) } ?: return null
   return subtypes.map {
     val location = Location(it.uri, it.selectionRange ?: it.range)

@@ -2067,8 +2067,13 @@ def apply_inheritance_markers_backport(base_dir):
     # Accept only exact prior marker templates (universal newlines normalize CRLF before hashing).
     import hashlib
     previous_marker_hashes = {
+        "impl/features/lineMarkers/LspInheritanceLineMarkerProvider.kt": {
+            "d1ff2d1f3e5a81c6855b3ad93a2afe7b2a779c41612e98201fefb8f91b3e201a",
+            "e98f31e5d74594febde80d50243ffac0a64f1f92dc78d1b7a87cf2eec4e2ddaf",
+        },
         "impl/features/lineMarkers/LspInheritanceMarkersRequests.kt": {
             "ef4890b9d3e5a8abccdaa83c7550c5e1903cba07b7d95d37965a044ffae8f548",
+            "1b4618533193f514b8674ad0c045fdc30190bd5f610d02dd64cb31007520990e",
         },
         "api/customization/LspInheritanceMarkersCustomizer.kt": {
             "59e60223e6a4408df0d0e970932575f3b7bcb5a0996257a33eae4ac322c47ea2",
@@ -2413,7 +2418,7 @@ internal suspend fun LspServerImpl.requestSubtypeTargets(file: VirtualFile, posi
   } ?: return null
   val items = sendRequest { it.textDocumentService.prepareTypeHierarchy(TypeHierarchyPrepareParams(docPos.document.id, docPos.position)) }
               ?: return null
-  val item = items.firstOrNull() ?: return null
+  val item = items.firstOrNull() ?: return emptyList()
   val subtypes = sendRequest { it.textDocumentService.typeHierarchySubtypes(TypeHierarchySubtypesParams(item)) } ?: return null
   return subtypes.map {
     val location = Location(it.uri, it.selectionRange ?: it.range)
@@ -2593,6 +2598,8 @@ import com.intellij.injected.editor.VirtualFileWindow
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.readAction
+import com.intellij.openapi.diagnostic.ControlFlowException
+import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.editor.markup.GutterIconRenderer
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
@@ -2608,6 +2615,7 @@ import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
 import com.intellij.platform.dartlsp.impl.LspCoroutineScopeService
 import com.intellij.platform.dartlsp.util.navigateOrShowPopup
 import com.intellij.psi.PsiElement
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -2691,12 +2699,20 @@ internal class LspInheritanceMarkerNavigationHandler(
           }
         }
         val fresh = position?.let {
-          when (marker.kind) {
-            LspInheritanceMarkerKind.IMPLEMENTED_METHOD, LspInheritanceMarkerKind.OVERRIDDEN_METHOD -> server.requestImplementationTargets(file, it)
-            else -> server.requestSubtypeTargets(file, it)
-          }?.let { targets -> server.withoutSelf(file, it, targets) }
+          val targets = try {
+            when (marker.kind) {
+              LspInheritanceMarkerKind.IMPLEMENTED_METHOD, LspInheritanceMarkerKind.OVERRIDDEN_METHOD -> server.requestImplementationTargets(file, it)
+              else -> server.requestSubtypeTargets(file, it)
+            }
+          }
+          catch (failure: Exception) {
+            if (failure is CancellationException || failure is ControlFlowException) throw failure
+            thisLogger().warn("LSP inheritance marker refresh failed", failure)
+            null
+          }
+          targets?.let { locations -> server.withoutSelf(file, it, locations) }
         }
-        fresh?.takeIf { it.isNotEmpty() } ?: marker.targets
+        fresh ?: marker.targets
       }
       withContext(Dispatchers.EDT) {
         if (server.highlightingCacheRegistry.inheritanceMarkersCache.supportsMarkerKind(file, marker.kind)) {
