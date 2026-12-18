@@ -101,7 +101,7 @@ class LspServerImpl internal constructor(
   internal val documentSyncManager = LspDocumentSyncManager(this)
   internal val watchedFiles = LspWatchedFiles(this)
   private val unsupportedFilePaths: MutableSet<String> = Collections.synchronizedSet(HashSet())
-  private val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)
+  internal val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)
 
   private lateinit var lsp4jServerConnector: Lsp4jServerConnector
   private val connectorLock = Any()
@@ -135,8 +135,17 @@ class LspServerImpl internal constructor(
 
   internal fun forEachOpenedFile(action: (VirtualFile) -> Unit) = documentSyncManager.forEachOpenedFile(action)
 
+  // IJPL-255205: only markers opt into close-time eviction; other caches retain their existing lifetime.
+  internal fun notifyFileClosed(file: VirtualFile) {
+    highlightingCacheRegistry.inheritanceMarkersCache.fileClosed(file)
+  }
+
   internal fun notifyFileOpened(file: VirtualFile) {
     eventBroadcaster.fileOpened(this, file)
+    // IJPL-255205: the first marker pass may have finished before this file was registered.
+    LspServerManagerImpl.getInstanceImpl(project).cs.launch {
+      highlightingCacheRegistry.inheritanceMarkersCache.refreshMarkers(file)
+    }
   }
 
   override fun sendNotification(lsp4jSender: (Lsp4jServer) -> Unit): Unit =

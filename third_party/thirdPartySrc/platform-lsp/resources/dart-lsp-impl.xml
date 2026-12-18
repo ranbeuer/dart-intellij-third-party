@@ -23,6 +23,11 @@
     <vfs.asyncListener
                        implementation="com.intellij.platform.dartlsp.impl.platformListeners.LspFileListener"/>
 
+    <!-- IJPL-255205 (189eef3b): remove after upstream sync includes downward markers. -->
+    <codeInsight.lineMarkerProvider language="" implementationClass="com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider"/>
+    <registryKey key="dart.lsp.inheritance.markers.max.symbols" defaultValue="200" description="Maximum inheritance marker candidates per file"/>
+    <registryKey key="dart.lsp.inheritance.markers.quiescence.ms" defaultValue="1000" description="Inheritance marker request debounce"/>
+
     <highlightingPassFactory implementation="com.intellij.platform.dartlsp.impl.features.highlighting.LspHighlightingPassFactory"/>
     <problemFileHighlightFilter implementation="com.intellij.platform.dartlsp.impl.features.highlighting.LspProblemFileHighlightFilter"/>
     <enterHandlerDelegate order="last"

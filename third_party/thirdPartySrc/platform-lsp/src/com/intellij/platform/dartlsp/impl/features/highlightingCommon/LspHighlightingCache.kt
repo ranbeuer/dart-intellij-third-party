@@ -14,6 +14,11 @@ import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
 import com.intellij.util.concurrency.annotations.RequiresReadLock
 import com.intellij.util.containers.MultiMap
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.ensureActive
 import org.eclipse.lsp4j.Range
 import java.util.Collections
 
@@ -25,23 +30,31 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
   private val fileToPendingEdits: MultiMap<VirtualFile, PendingEdit> = MultiMap()
   private val fileToPsiModCountWhenRequestSent: MutableMap<VirtualFile, Long> = Collections.synchronizedMap(mutableMapOf())
 
+  // IJPL-255205: opt-in marker lifecycle only; remove after upstream cache sync.
+  protected open val cancellablePull: Boolean = false
+  private val inFlight = mutableMapOf<VirtualFile, Job>()
+
   @RequiresReadLock
   abstract fun isSupportedForFile(file: VirtualFile): Boolean
 
   @RequiresBackgroundThread
   @RequiresReadLock
   internal fun getHighlightings(file: VirtualFile): List<LspCachedHighlighting<T>> {
-    if (!isSupportedForFile(file)) return emptyList()
+    if (!cancellablePull && !isSupportedForFile(file)) return emptyList()
 
-    synchronized(this) {
+    var pull: Job? = null
+    val result = synchronized(this) {
+      if (cancellablePull && !isSupportedForFile(file)) return emptyList()
       val highlightingsSnapshot = fileToCachedHighlightingsSnapshot[file]
 
-      if (highlightingsSnapshot?.psiModCount != PsiModificationTracker.getInstance(project).modificationCount) {
-        scheduleHighlightingsUpdate(file)
+      val generation = PsiModificationTracker.getInstance(project).modificationCount
+      if (highlightingsSnapshot?.psiModCount != generation) {
+        if (cancellablePull) pull = registerPull(file, generation)
+        else scheduleHighlightingsUpdate(file)
       }
 
       if (highlightingsSnapshot == null || highlightingsSnapshot.cachedHighlightings.isEmpty()) {
-        return emptyList()
+        return@synchronized emptyList()
       }
 
       val updatedHighlightings = applyPendingEdits(file, highlightingsSnapshot.cachedHighlightings)
@@ -49,8 +62,34 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
       fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(highlightingsSnapshot.psiModCount, updatedHighlightings)
       fileToPendingEdits.remove(file)
 
-      return updatedHighlightings
+      updatedHighlightings
     }
+    pull?.start()
+    return result
+  }
+
+  // Called under the read lock and cache monitor, in that order. Dispatch cannot reorder ownership.
+  @RequiresReadLock
+  private fun registerPull(file: VirtualFile, generation: Long): Job? {
+    if (fileToPsiModCountWhenRequestSent[file] == generation) return null
+
+    val job = LspCoroutineScopeService.getInstance(project).cs.launch(start = CoroutineStart.LAZY) {
+      val infosFromServer = sendRequest(file) ?: return@launch
+      responseReceived(file, generation, infosFromServer)
+    }
+    fileToPsiModCountWhenRequestSent[file] = generation
+    val previous = inFlight.put(file, job)
+    // Also release the generation if the scope is cancelled before the body starts.
+    job.invokeOnCompletion {
+      synchronized(this@LspHighlightingCache) {
+        if (inFlight[file] === job) {
+          inFlight.remove(file)
+          fileToPsiModCountWhenRequestSent.remove(file)
+        }
+      }
+    }
+    previous?.cancel()
+    return job
   }
 
   private fun scheduleHighlightingsUpdate(file: VirtualFile) {
@@ -70,6 +109,36 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
    * @param psiModCount `PsiModificationTracker.modificationCount` at the moment of sending the request to the server
    */
   private suspend fun responseReceived(file: VirtualFile, psiModCount: Long, infosFromServer: List<Pair<Range, T>>) {
+    if (cancellablePull) {
+      val job = currentCoroutineContext().job
+      // Keep range conversion and publication under the same read lock as the generation check.
+      val applied = readAction {
+        val generation = PsiModificationTracker.getInstance(project).modificationCount
+        if (psiModCount != generation) {
+          val retry = synchronized(this@LspHighlightingCache) {
+            job.ensureActive()
+            if (inFlight[file] !== job || !isSupportedForFile(file)) return@readAction false
+            registerPull(file, generation)
+          }
+          retry?.start()
+          return@readAction false
+        }
+
+        val document = FileDocumentManager.getInstance().getDocument(file) ?: return@readAction false
+        val highlightings = buildHighlightings(document, infosFromServer)
+        synchronized(this@LspHighlightingCache) {
+          job.ensureActive()
+          if (inFlight[file] !== job || !isSupportedForFile(file)) return@readAction false
+          applyServerHighlightings(file, psiModCount, highlightings)
+          true
+        }
+      }
+      if (!applied) return
+      job.ensureActive()
+      onResponseReceived(file)
+      return
+    }
+
     val highlightings = readAction {
       if (psiModCount != PsiModificationTracker.getInstance(project).modificationCount) {
         scheduleHighlightingsUpdate(file)
@@ -122,7 +191,17 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
     return applyPendingEdits(highlightings, edits)
   }
 
+  internal fun fileClosed(file: VirtualFile) = synchronized(this) {
+    inFlight.remove(file)?.cancel()
+    fileToCachedHighlightingsSnapshot.remove(file)
+    fileToPendingEdits.remove(file)
+    fileToPsiModCountWhenRequestSent.remove(file)
+  }
+
   override fun clearCache() = synchronized(this) {
+    val pulls = inFlight.values.toList()
+    inFlight.clear()
+    pulls.forEach { it.cancel() }
     fileToCachedHighlightingsSnapshot.clear()
     fileToPendingEdits.clear()
     fileToPsiModCountWhenRequestSent.clear()

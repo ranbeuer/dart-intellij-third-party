@@ -8,6 +8,8 @@ import com.intellij.codeInsight.navigation.PsiTargetNavigator;
 import com.intellij.icons.AllIcons;
 import com.intellij.openapi.editor.markup.GutterIconRenderer;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkerKind;
+import com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.search.GlobalSearchScope;
 import com.intellij.psi.util.PsiTreeUtil;
@@ -51,19 +53,23 @@ public final class DartServerImplementationsMarkerProvider implements LineMarker
     // classes
     for (DartServerData.DartRegion implementedClassRegion : service.getImplementedClasses(file)) {
       if (implementedClassRegion.getOffset() == nameOffset && implementedClassRegion.getLength() == nameLength) {
-        return createMarkerClass(name);
+        return LspInheritanceLineMarkerProvider.hasProvider(name.getProject(), file, LspInheritanceMarkerKind.SUBCLASSED_CLASS)
+               ? null : createMarkerClass(name);
       }
     }
     // members
     for (DartServerData.DartRegion implementedMemberRegion : service.getImplementedMembers(file)) {
       if (implementedMemberRegion.getOffset() == nameOffset && implementedMemberRegion.getLength() == nameLength) {
-        return createMarkerMember(name);
+        // Dart reports class and mixin containers as Class, not Interface.
+        return LspInheritanceLineMarkerProvider.hasProvider(name.getProject(), file, LspInheritanceMarkerKind.OVERRIDDEN_METHOD)
+               ? null : createMarkerMember(name);
       }
     }
     // not found
     return null;
   }
 
+    // Legacy downward fallback; remove once LSP fully replaces DAS (#404).
     private static @NotNull LineMarkerInfo createMarkerClass(final @NotNull DartComponentName name) {
         final VirtualFile file = name.getContainingFile().getVirtualFile();
         PsiElement anchor = PsiTreeUtil.getDeepestFirst(name);
@@ -98,6 +104,7 @@ public final class DartServerImplementationsMarkerProvider implements LineMarker
     }
 
 
+    // Legacy downward fallback; remove once LSP fully replaces DAS (#404).
     private static @NotNull LineMarkerInfo createMarkerMember(final @NotNull DartComponentName name) {
         final VirtualFile file = name.getContainingFile().getVirtualFile();
         PsiElement anchor = PsiTreeUtil.getDeepestFirst(name);

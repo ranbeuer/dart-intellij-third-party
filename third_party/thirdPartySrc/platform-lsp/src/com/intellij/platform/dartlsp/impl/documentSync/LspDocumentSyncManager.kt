@@ -78,6 +78,7 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
       return
     }
 
+    server.notifyFileClosed(file) // IJPL-255205: cancel/evict marker work before either didClose path.
     val document = FileDocumentManager.getInstance().getDocument(file)
     if (document == null) {
       // Document already gone — can only send a plain textDocument/didClose.
