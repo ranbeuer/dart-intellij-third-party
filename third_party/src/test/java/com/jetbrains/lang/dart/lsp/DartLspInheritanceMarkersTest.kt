@@ -76,13 +76,14 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
 
     fun testClassAndLegacyRouting() {
         val (target, text) = configure("class Base {}", "class Concrete extends Base {}")
-        val marker = awaitMarker(6, "Base")
-        assertNull("Only LSP owns the downward marker", legacyAt(6))
+        val sourceOffset = baseOffset()
+        val marker = awaitMarker(sourceOffset, "Base")
+        assertNull("Only LSP owns the downward marker", legacyAt(sourceOffset))
         navigate(marker, target, text.indexOf("Concrete"))
 
         DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
         assertEmpty(collectMarkers())
-        PlatformTestUtil.waitWithEventsDispatching("Legacy downward marker", { legacyAt(6) != null }, 10)
+        PlatformTestUtil.waitWithEventsDispatching("Legacy downward marker", { legacyAt(sourceOffset) != null }, 10)
     }
 
     fun testMethodAndUpwardMarker() {
@@ -109,7 +110,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         assertEquals(200, cap.asInteger())
         cap.setValue(2, myFixture.testRootDisposable)
         configure("class Base {}\nclass Unrelated {}\n", "class Concrete extends Base {}")
-        awaitMarker(6, "Base") // Exactly two eligible symbols: the marker is still allowed.
+        awaitMarker(baseOffset(), "Base") // Exactly two eligible symbols: the marker is still allowed.
         cap.setValue(1, myFixture.testRootDisposable)
         WriteCommandAction.runWriteCommandAction(project) {
             val document = myFixture.editor.document
@@ -118,11 +119,11 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         PlatformTestUtil.waitWithEventsDispatching("Over-cap snapshot replaces the existing marker", {
             collectMarkers().isEmpty()
         }, 10)
-        assertNull("The upstream cap must not enable legacy fallback", legacyAt(6))
+        assertNull("The upstream cap must not enable legacy fallback", legacyAt(baseOffset()))
     }
 
     fun testDocumentSymbolDisabledKeepsOnlyLegacyMarker() = withEndpoint(symbols = false) { requests ->
-        assertNotNull("LSP without discovery must not suppress legacy", legacyAt(6))
+        assertNotNull("LSP without discovery must not suppress legacy", legacyAt(baseOffset()))
         assertEmpty(collectMarkers())
         assertEquals(0, requests.get())
     }
@@ -134,7 +135,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         }, 10)
         assertEquals(1, requests.get())
         assertEmpty(collectMarkers())
-        assertNull("An empty LSP result does not restore the legacy marker", legacyAt(6))
+        assertNull("An empty LSP result does not restore the legacy marker", legacyAt(baseOffset()))
         assertNotNull("Without implementation capability the member stays legacy",
             legacyAt(myFixture.file.text.indexOf("method")))
     }
@@ -149,7 +150,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
                 CompletableFuture.completedFuture(listOf(TypeHierarchyItem("Concrete", SymbolKind.Class, target.url, selection, selection)))
             }
         }) { requests ->
-            val marker = awaitMarker(6, "Base")
+            val marker = awaitMarker(baseOffset(), "Base")
             assertEquals(1, requests.get())
             failRefresh.complete(Unit)
             navigate(marker, targetFile(), "import 'source.dart';\nclass ".length)
@@ -168,7 +169,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
             val concrete = TypeHierarchyItem("Concrete", SymbolKind.Class, target.url, selection, selection)
             CompletableFuture.completedFuture(if (prepares.get() == 1) listOf(concrete) else emptyList())
         }) { requests ->
-            val marker = awaitMarker(6, "Base")
+            val marker = awaitMarker(baseOffset(), "Base")
             assertEquals(1, prepares.get())
             assertEquals(1, requests.get())
             assertClickStaysPut(marker)
@@ -195,8 +196,8 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
             awaitMarker(myFixture.file.text.indexOf("method"), "method")
             assertEquals(1, prepares.get())
             assertEquals(0, requests.get())
-            assertFalse(collectMarkers().any { it.startOffset == 6 })
-            assertNull(legacyAt(6))
+            assertFalse(collectMarkers().any { it.startOffset == baseOffset() })
+            assertNull(legacyAt(baseOffset()))
         }
     }
 
@@ -289,9 +290,10 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
     ) {
         DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
         val (target, _) = configure("class Base { void method() {} }", "class Concrete extends Base { void method() {} }")
+        val classOffset = baseOffset()
         val memberOffset = myFixture.file.text.indexOf("method")
         PlatformTestUtil.waitWithEventsDispatching("Legacy class and member markers available before switching servers", {
-            legacyAt(6) != null && legacyAt(memberOffset) != null
+            legacyAt(classOffset) != null && legacyAt(memberOffset) != null
         }, 10)
         project.getService(DartBridgeLspServerManager::class.java).stopBridgeServer()
         val manager = LspServerManager.getInstance(project)
@@ -317,7 +319,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
                 })
                 PlatformTestUtil.waitWithEventsDispatching("Marker test socket connected", { accepted.isDone }, 10)
                 accepted.get().use { socket ->
-                    val nameRange = Range(Position(0, 6), Position(0, 10))
+                    val nameRange = Range(Position(0, classOffset), Position(0, classOffset + "Base".length))
                     val declaration = Range(Position(0, 0), Position(0, myFixture.file.textLength))
                     val memberRange = Range(Position(0, memberOffset), Position(0, memberOffset + "method".length))
                     val endpoint = object : Lsp4jServer, TextDocumentService, WorkspaceService {
@@ -395,8 +397,8 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
     fun testStaticFieldDoesNotNavigateToUnrelatedGetter() {
         val source = "class Base { static final int id = 0; }"
         configure(source, "class Concrete extends Base { int get id => 1; }")
-        awaitMarker(6, "Base") // Wait for the complete snapshot, including any member requests.
-        assertEquals(listOf(6), collectMarkers().map { it.startOffset })
+        awaitMarker(baseOffset(), "Base") // Wait for the complete snapshot, including any member requests.
+        assertEquals(listOf(baseOffset()), collectMarkers().map { it.startOffset })
     }
 
     fun testStaticFieldsDoNotConsumeCandidateBudget() {
@@ -420,7 +422,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         assertEquals(200, Registry.intValue("dart.lsp.inheritance.markers.max.symbols"))
         val fields = (1..198).joinToString("\n") { "int f$it = 0;" }
         configure("class Base {}\nclass Fields {\n$fields\n}", "class Concrete extends Base {}")
-        awaitMarker(6, "Base") // Two classes plus 198 fields, even though Fields has no subtypes.
+        awaitMarker(baseOffset(), "Base") // Two classes plus 198 fields, even though Fields has no subtypes.
         WriteCommandAction.runWriteCommandAction(project) {
             val document = myFixture.editor.document
             document.insertString(document.textLength - 1, "int extra = 0;\n")
@@ -428,7 +430,7 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
         PlatformTestUtil.waitWithEventsDispatching("201 candidates suppress the whole snapshot", {
             collectMarkers().isEmpty()
         }, 10)
-        assertNull(legacyAt(6))
+        assertNull(legacyAt(baseOffset()))
     }
 
     fun testGetter() = checkDestination("value", "abstract class Base { int get value; }",
@@ -462,6 +464,10 @@ class DartLspInheritanceMarkersTest : CodeInsightFixtureTestCase<ModuleFixtureBu
             LspServerManager.getInstance(project).getServersForProvider(DartLspServerSupportProvider::class.java)
                 .any { it is LspServerImpl && it.isFileOpened(file) }
         }, 10)
+    }
+
+    private fun baseOffset(): Int = myFixture.file.text.indexOf("Base").also {
+        check(it >= 0) { "Expected a Base declaration in ${myFixture.file.name}" }
     }
 
     private fun targetFile() = checkNotNull(myFixture.findFileInTempDir("target.dart")) {
