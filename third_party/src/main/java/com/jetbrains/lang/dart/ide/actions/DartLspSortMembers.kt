@@ -6,6 +6,7 @@
 package com.jetbrains.lang.dart.ide.actions
 
 import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.util.ProgressIndicatorUtils
 import com.intellij.openapi.project.Project
@@ -104,8 +105,15 @@ object DartLspSortMembers {
     try {
       // The server sends `workspace/applyEdit` and waits for our answer before it answers `executeCommand`,
       // so once `future` completes, the edit (if any) has been captured.
-      @Suppress("UsagesOfObsoleteApi")
-      ProgressIndicatorUtils.awaitWithCheckCanceled(future, ProgressManager.getInstance().progressIndicator)
+      try {
+        @Suppress("UsagesOfObsoleteApi")
+        ProgressIndicatorUtils.awaitWithCheckCanceled(future, ProgressManager.getInstance().progressIndicator)
+      }
+      catch (e: RuntimeException) {
+        // awaitWithCheckCanceled rethrows a failed future as RuntimeException(ExecutionException);
+        // let `future.get()` below report it. Cancellation (or anything else) propagates as is.
+        if (e is ProcessCanceledException || !future.isCompletedExceptionally) throw e
+      }
       future.get()
     }
     catch (e: ExecutionException) {
