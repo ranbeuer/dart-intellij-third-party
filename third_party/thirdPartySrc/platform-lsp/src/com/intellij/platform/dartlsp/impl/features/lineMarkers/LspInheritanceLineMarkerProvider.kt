@@ -5,6 +5,7 @@ package com.intellij.platform.dartlsp.impl.features.lineMarkers
 import com.intellij.codeInsight.daemon.GutterIconNavigationHandler
 import com.intellij.codeInsight.daemon.LineMarkerInfo
 import com.intellij.codeInsight.daemon.LineMarkerProviderDescriptor
+import com.intellij.codeInsight.daemon.MergeableLineMarkerInfo
 import com.intellij.codeInsight.daemon.NavigateAction
 import com.intellij.icons.AllIcons
 import com.intellij.injected.editor.VirtualFileWindow
@@ -90,16 +91,22 @@ internal class LspInheritanceLineMarkerProvider : LineMarkerProviderDescriptor()
       LspInheritanceMarkerKind.OVERRIDDEN_METHOD, LspInheritanceMarkerKind.SUBCLASSED_CLASS -> AllIcons.Gutter.OverridenMethod
     }
     val tooltip = tooltip(marker)
-    val info = LineMarkerInfo(
-      anchor,
-      anchorRange,
-      icon,
-      { tooltip },
-      LspInheritanceMarkerNavigationHandler(lspServer, file, anchorRange.startOffset, marker),
-      GutterIconRenderer.Alignment.RIGHT,
-      { tooltip },
-    )
+    val handler = LspInheritanceMarkerNavigationHandler(lspServer, file, anchorRange.startOffset, marker)
+    val info = InheritanceMarkerInfo(anchor, anchorRange, icon, tooltip, handler)
     return NavigateAction.setNavigateAction(info, tooltip, IdeActions.ACTION_GOTO_IMPLEMENTATION)
+  }
+
+  // IJPL-255205: let LineMarkersPass group same-line actions until upstream does so itself.
+  private class InheritanceMarkerInfo(
+    anchor: PsiElement,
+    range: TextRange,
+    private val markerIcon: Icon,
+    tooltip: @NlsContexts.Tooltip String,
+    handler: LspInheritanceMarkerNavigationHandler,
+  ) : MergeableLineMarkerInfo<PsiElement>(anchor, range, markerIcon, { tooltip }, handler, GutterIconRenderer.Alignment.RIGHT, { tooltip }) {
+    override fun canMergeWith(info: MergeableLineMarkerInfo<*>): Boolean = info is InheritanceMarkerInfo
+    override fun getCommonIcon(infos: List<MergeableLineMarkerInfo<*>>): Icon = markerIcon
+    override fun getCommonIconAlignment(infos: List<MergeableLineMarkerInfo<*>>) = GutterIconRenderer.Alignment.RIGHT
   }
 
   private fun tooltip(marker: LspInheritanceMarker): @NlsContexts.Tooltip String = when (marker.kind) {

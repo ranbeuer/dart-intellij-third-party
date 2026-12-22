@@ -19,6 +19,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ApplicationNamesInfo
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.editor.colors.TextAttributesKey
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.BaseProjectDirectories.Companion.getBaseDirectories
 import com.intellij.openapi.project.Project
@@ -79,6 +80,9 @@ import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationDisa
 import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationSupport
 import com.intellij.platform.dartlsp.api.customization.LspGoToTypeDefinitionSupport
 import com.intellij.platform.dartlsp.api.customization.LspHoverSupport
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersCustomizer
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersDisabled
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
 import com.intellij.platform.dartlsp.api.customization.LspInlayHintCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspInlayHintDisabled
 import com.intellij.platform.dartlsp.api.customization.LspIntentionAction
@@ -95,7 +99,10 @@ import com.intellij.platform.dartlsp.api.customization.LspSemanticTokensSupport
 import com.intellij.platform.dartlsp.api.customization.LspSignatureHelpSupport
 import com.intellij.platform.dartlsp.api.customization.LspTypeHierarchySupport
 import com.intellij.platform.dartlsp.api.customization.LspWorkspaceSymbolDisabled
+import com.intellij.platform.dartlsp.util.getOffsetInDocument
+import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
+import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.util.execution.ParametersListUtil
 import com.intellij.util.io.URLUtil
 import com.jetbrains.lang.dart.DartBundle
@@ -105,6 +112,9 @@ import com.jetbrains.lang.dart.analyzer.DartAnalysisServerService
 import com.jetbrains.lang.dart.highlight.DartSyntaxHighlighterColors
 import com.jetbrains.lang.dart.ide.toolingDaemon.DartToolingDaemonService
 import com.jetbrains.lang.dart.logging.PluginLogger
+import com.jetbrains.lang.dart.psi.DartComponent
+import com.jetbrains.lang.dart.psi.DartComponentName
+import com.jetbrains.lang.dart.psi.DartExtensionTypeDeclaration
 import com.jetbrains.lang.dart.sdk.DartConfigurable
 import com.jetbrains.lang.dart.sdk.DartSdk
 import com.jetbrains.lang.dart.sdk.DartSdkLibUtil
@@ -118,6 +128,7 @@ import org.eclipse.lsp4j.CodeActionLiteralSupportCapabilities
 import org.eclipse.lsp4j.CompletionItem
 import org.eclipse.lsp4j.CompletionItemKind
 import org.eclipse.lsp4j.ConfigurationItem
+import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.InitializeParams
 import org.eclipse.lsp4j.InitializeResult
 import org.eclipse.lsp4j.MessageActionItem
@@ -127,6 +138,7 @@ import org.eclipse.lsp4j.PublishDiagnosticsParams
 import org.eclipse.lsp4j.SemanticTokenModifiers
 import org.eclipse.lsp4j.SemanticTokenTypes
 import org.eclipse.lsp4j.ShowMessageRequestParams
+import org.eclipse.lsp4j.SymbolKind
 import org.eclipse.lsp4j.TextDocumentClientCapabilities
 import java.io.File
 import java.net.URI
@@ -337,6 +349,12 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
                 override fun shouldAskServerForDocumentHighlights(psiFile: PsiFile): Boolean = true
             }
         override val signatureHelpCustomizer = LspSignatureHelpSupport()
+        override val inheritanceMarkersCustomizer: LspInheritanceMarkersCustomizer
+            get() = if (DartConfigurable.isExperimentalLspFeaturesEnabled(project)) {
+                DartInheritanceMarkersSupport
+            } else {
+                LspInheritanceMarkersDisabled
+            }
         override val documentSymbolCustomizer: LspDocumentSymbolCustomizer
             get() = if (DartConfigurable.isExperimentalLspFeaturesEnabled(project)) {
                 LspDocumentSymbolSupport()
@@ -711,5 +729,29 @@ open class DartLsp4jClient @JvmOverloads constructor(
     companion object {
         private val LOG = PluginLogger.createLogger(DartLsp4jClient::class.java)
         private const val NOTIFICATION_GROUP_ID = "Dart Analysis Server"
+    }
+}
+
+// Dart maps both extension forms to Namespace and reports static members as implementations.
+// Keep the protocol's targets, but only query declarations that participate in inheritance.
+private object DartInheritanceMarkersSupport : LspInheritanceMarkersSupport() {
+    override fun shouldAskServerForMarkers(file: VirtualFile): Boolean =
+        file.isInLocalFileSystem && file.fileType == DartFileType.INSTANCE
+
+    override fun isClassLikeSymbol(project: Project, file: VirtualFile, symbol: DocumentSymbol): Boolean =
+        super.isClassLikeSymbol(symbol.kind) ||
+            (symbol.kind == SymbolKind.Namespace && nameAt(project, file, symbol)?.parent is DartExtensionTypeDeclaration)
+
+    override fun isMethodLikeSymbol(project: Project, file: VirtualFile, symbol: DocumentSymbol): Boolean {
+        if (!super.isMethodLikeSymbol(symbol.kind) && symbol.kind != SymbolKind.Property && symbol.kind != SymbolKind.Field) return false
+        val component = nameAt(project, file, symbol)?.parent as? DartComponent ?: return false
+        return !component.isStatic
+    }
+
+    private fun nameAt(project: Project, file: VirtualFile, symbol: DocumentSymbol): DartComponentName? {
+        val document = FileDocumentManager.getInstance().getCachedDocument(file) ?: return null
+        val offset = getOffsetInDocument(document, symbol.selectionRange.start) ?: return null
+        val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(document) ?: return null
+        return PsiTreeUtil.getParentOfType(psiFile.findElementAt(offset), DartComponentName::class.java)
     }
 }
