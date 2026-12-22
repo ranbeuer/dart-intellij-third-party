@@ -4,6 +4,7 @@ package com.intellij.platform.dartlsp.api.customization
 
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.psi.PsiFile
 import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.SymbolKind
@@ -34,6 +35,12 @@ open class LspInheritanceMarkersSupport : LspInheritanceMarkersCustomizer() {
    * Override this method to limit the feature to files where the server answers fast.
    */
   open fun shouldAskServerForMarkers(file: VirtualFile): Boolean = true
+
+  /**
+   * For servers without a hierarchy refresh notification, identify declaration changes that can
+   * affect other files. Return null to keep upstream document-only freshness (IJPL-255205).
+   */
+  open fun declarationTokens(file: PsiFile): List<String>? = null
 
   /**
    * A method-like symbol gets an "implemented/overridden by" marker from the `textDocument/implementation` request.

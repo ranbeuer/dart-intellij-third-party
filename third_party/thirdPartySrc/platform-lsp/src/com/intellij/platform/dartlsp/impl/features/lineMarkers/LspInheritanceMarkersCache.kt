@@ -2,10 +2,21 @@
 // IJPL-255205 (e7be2e98): remove this backport when the upstream marker implementation is synced.
 package com.intellij.platform.dartlsp.impl.features.lineMarkers
 
+import com.intellij.codeInsight.daemon.impl.EditorTracker
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ReadConstraint
+import com.intellij.openapi.application.constrainedReadAction
 import com.intellij.openapi.application.readAction
+import com.intellij.openapi.application.runInEdt
 import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.editor.Document
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.registry.Registry
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationSupport
@@ -14,11 +25,14 @@ import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkerKind
 import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
 import com.intellij.platform.dartlsp.api.customization.LspTypeHierarchySupport
 import com.intellij.platform.dartlsp.impl.LspServerImpl
+import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
 import com.intellij.platform.dartlsp.impl.LspDocument
 import com.intellij.platform.dartlsp.impl.aggregatePerDocumentResults
 import com.intellij.platform.dartlsp.impl.features.LspFeaturesRefreshing
 import com.intellij.platform.dartlsp.impl.features.documentSymbol.toDocumentSymbols
 import com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspHighlightingCache
+import com.intellij.psi.PsiDocumentManager
+import com.intellij.util.ui.launchOnShow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -94,7 +108,7 @@ internal class LspInheritanceMarkersCache(
                      ?: return@forEachDocumentInFile null
 
       val roots = response.toDocumentSymbols()
-      val scope = readAction {
+      val scope = constrainedReadAction(ReadConstraint.withDocumentsCommitted(project)) {
         selectSymbols(file, customizer, roots, implementationAllowed, typeHierarchyAllowed)
       }
       val candidateCount = scope.interfaceMembers.size + scope.containers.size + scope.classMembers.size
@@ -240,6 +254,35 @@ internal class LspInheritanceMarkersCache(
     }
   }
 
+  override fun declarationTokens(document: Document): List<String>? {
+    val support = lspServer.descriptor.lspCustomization.inheritanceMarkersCustomizer as? LspInheritanceMarkersSupport ?: return null
+    val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(document) ?: return null
+    return support.declarationTokens(psiFile)
+  }
+
+  // Only accepted edits invalidate peers. Never propagate a refresh response back to its source.
+  override fun declarationsChanged(file: VirtualFile) {
+    runInEdt {
+      if (project.isDisposed) return@runInEdt
+      val manager = FileEditorManager.getInstance(project)
+      // The daemon can retain previously active editors behind another tab. Prefer real
+      // split selections, falling back to daemon activity for editors without a visible UI.
+      val visible = manager.selectedFiles.toMutableSet()
+      if (manager.selectedEditors.none { it.component.isShowing }) {
+        EditorTracker.getInstance(project).activeEditors.mapNotNullTo(visible) { it.virtualFile }
+      }
+      for ((peer, editors) in manager.allEditors.filterIsInstance<TextEditor>().groupBy { it.file }) {
+        if (peer == null || peer == file || !isSupportedForFile(peer)) continue
+        if (peer in visible) {
+          editors.forEach { it.getUserData(pendingRefresh)?.let(Disposer::dispose) }
+          forceFullRepull(peer)
+          schedulePull(peer)
+        }
+        else editors.forEach { refreshWhenShown(project, it, peer) }
+      }
+    }
+  }
+
   override suspend fun onResponseReceived(file: VirtualFile) {
     LspFeaturesRefreshing.restartDaemonForFile(lspServer.project, file)
   }
@@ -273,5 +316,32 @@ internal class LspInheritanceMarkersCache(
 
   companion object {
     private const val MAX_PARALLEL_REQUESTS = 4
+  }
+}
+
+// An unfocused split need not fire selectionChanged. Follow component visibility instead.
+// Never capture a server: it may restart while the editor is hidden.
+private val pendingRefresh = Key.create<Disposable>("dart.lsp.inheritance.pending")
+
+private fun refreshWhenShown(project: Project, editor: TextEditor, file: VirtualFile) {
+  if (editor.getUserData(pendingRefresh) != null) return
+  val lifetime = Disposer.newDisposable(editor, "LSP inheritance markers")
+  editor.putUserData(pendingRefresh, lifetime)
+  val job = editor.editor.contentComponent.launchOnShow("Refresh LSP inheritance markers") {
+    readAction {
+      if (project.isDisposed || !file.isValid) return@readAction
+      for (server in LspServerManagerImpl.getInstanceImpl(project).getServersWithThisFileOpen(file)) {
+        val cache = server.highlightingCacheRegistry.inheritanceMarkersCache
+        if (!cache.isSupportedForFile(file)) continue
+        cache.forceFullRepull(file)
+        cache.schedulePull(file)
+      }
+      // A pull refreshes all views of the same document.
+      FileEditorManager.getInstance(project).getEditors(file).forEach { it.getUserData(pendingRefresh)?.let(Disposer::dispose) }
+    }
+  }
+  Disposer.register(lifetime) {
+    editor.putUserData(pendingRefresh, null)
+    job.cancel()
   }
 }

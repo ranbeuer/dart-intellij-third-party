@@ -100,8 +100,11 @@ import com.intellij.platform.dartlsp.api.customization.LspSignatureHelpSupport
 import com.intellij.platform.dartlsp.api.customization.LspTypeHierarchySupport
 import com.intellij.platform.dartlsp.api.customization.LspWorkspaceSymbolDisabled
 import com.intellij.platform.dartlsp.util.getOffsetInDocument
+import com.intellij.psi.PsiComment
 import com.intellij.psi.PsiDocumentManager
+import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiWhiteSpace
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.util.execution.ParametersListUtil
 import com.intellij.util.io.URLUtil
@@ -115,6 +118,8 @@ import com.jetbrains.lang.dart.logging.PluginLogger
 import com.jetbrains.lang.dart.psi.DartComponent
 import com.jetbrains.lang.dart.psi.DartComponentName
 import com.jetbrains.lang.dart.psi.DartExtensionTypeDeclaration
+import com.jetbrains.lang.dart.psi.DartFunctionBody
+import com.jetbrains.lang.dart.psi.DartVarInit
 import com.jetbrains.lang.dart.sdk.DartConfigurable
 import com.jetbrains.lang.dart.sdk.DartSdk
 import com.jetbrains.lang.dart.sdk.DartSdkLibUtil
@@ -737,6 +742,22 @@ open class DartLsp4jClient @JvmOverloads constructor(
 private object DartInheritanceMarkersSupport : LspInheritanceMarkersSupport() {
     override fun shouldAskServerForMarkers(file: VirtualFile): Boolean =
         file.isInLocalFileSystem && file.fileType == DartFileType.INSTANCE
+
+    // Dart documentSymbol omits extends/implements and import prefixes. Compare declaration
+    // tokens, not offsets or a text hash; never resolve inheritance on the client.
+    override fun declarationTokens(file: PsiFile): List<String> = buildList {
+        fun visit(element: PsiElement) {
+            ProgressManager.checkCanceled()
+            if (element is PsiComment || element is PsiWhiteSpace || element is DartFunctionBody || element is DartVarInit) return
+            var child = element.firstChild
+            if (child == null) add(element.text)
+            while (child != null) {
+                visit(child)
+                child = child.nextSibling
+            }
+        }
+        visit(file)
+    }
 
     override fun isClassLikeSymbol(project: Project, file: VirtualFile, symbol: DocumentSymbol): Boolean =
         super.isClassLikeSymbol(symbol.kind) ||

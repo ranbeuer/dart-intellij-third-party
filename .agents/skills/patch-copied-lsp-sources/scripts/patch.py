@@ -1796,7 +1796,8 @@ private class LspRenameTargetFile(
                 f.write(factory_content)
 
     # 24. Inheritance gutters, IJPL-255205, JetBrains/intellij-community e7be2e98.
-    # Drop after syncing the upstream implementation; see SKILL.md for snapshot adaptations.
+    # Drop after syncing upstream. Retire the Dart declaration/visibility adapter on server refresh support
+    # and native same-line grouping when provided upstream; see SKILL.md.
     apply_marker_backport(Path(walk_dir))
 
     print("Patch applied successfully!")

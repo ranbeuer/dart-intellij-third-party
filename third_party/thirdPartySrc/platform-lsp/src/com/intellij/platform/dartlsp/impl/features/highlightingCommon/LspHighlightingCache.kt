@@ -1,5 +1,7 @@
 package com.intellij.platform.dartlsp.impl.features.highlightingCommon
 
+import com.intellij.openapi.application.ReadConstraint
+import com.intellij.openapi.application.constrainedReadAction
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
@@ -61,7 +63,7 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
 
       val updatedHighlightings = applyPendingEdits(file, highlightingsSnapshot.cachedHighlightings)
 
-      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(highlightingsSnapshot.stamp, updatedHighlightings)
+      fileToCachedHighlightingsSnapshot[file] = highlightingsSnapshot.copy(cachedHighlightings = updatedHighlightings)
       fileToPendingEdits.remove(file)
 
       return updatedHighlightings
@@ -157,6 +159,10 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
 
   protected abstract suspend fun sendRequest(file: VirtualFile): List<Pair<Range, T>>?
 
+  // IJPL-255205: opt in only for servers missing cross-file hierarchy notifications.
+  protected open fun declarationTokens(document: Document): List<String>? = null
+  protected open fun declarationsChanged(file: VirtualFile) {}
+
   private suspend fun responseReceived(file: VirtualFile, stamp: Long, items: List<Pair<Range, T>>, job: Job?) {
     val highlightings = readAction {
       if (job == null && stamp != PsiModificationTracker.getInstance(project).modificationCount) {
@@ -174,7 +180,15 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
       }
       val result = buildHighlightings(document, items)
       // Commit document pulls under the same read action as the stamp check, even for stamp-only changes.
-      if (job != null && !applyServerHighlightings(file, stamp, result, job)) return@readAction null
+      if (job != null) {
+        val tokens = declarationTokens(document)
+        val changed = synchronized(this) {
+          val previous = fileToCachedHighlightingsSnapshot[file]
+          if (!applyServerHighlightings(file, stamp, result, job, tokens)) return@readAction null
+          previous?.edited == true && tokens != null && tokens != previous.declarations
+        }
+        if (changed) declarationsChanged(file)
+      }
       result
     } ?: return
 
@@ -196,11 +210,12 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
     stamp: Long,
     highlightings: List<LspCachedHighlighting<T>>,
     job: Job? = null,
+    declarations: List<String>? = null,
   ): Boolean = synchronized(this) {
     // A forced refresh may have cancelled this request after the last suspension point.
     job?.ensureActive()
     if (job != null && fileToInFlightRequest[file]?.job !== job) return false
-    fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(stamp, highlightings)
+    fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(stamp, highlightings, declarations)
     fileToPendingEdits.remove(file)
     if (job == null) fileToStampWhenRequestSent.remove(file)
     true
@@ -219,14 +234,16 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
     }
     if (quiescenceDelay == null) return@synchronized
 
+    // Retain edit provenance through a forced refresh, including edits during the initial pull.
+    if (snapshot != null || file in fileToInFlightRequest) {
+      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(
+        STALE_DOC_MOD_STAMP, snapshot?.cachedHighlightings.orEmpty(), snapshot?.declarations, edited = true,
+      )
+    }
     // Undo can restore the original stamp. Supersede a sent request, but let a settling job sample again.
-    if (fileToInFlightRequest[file]?.settling == false) {
-      forceFullRepull(file)
-      scheduleHighlightingsUpdate(file)
-    }
-    else if (snapshot != null && snapshot.stamp != STALE_DOC_MOD_STAMP) {
-      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(STALE_DOC_MOD_STAMP, snapshot.cachedHighlightings)
-    }
+    if (fileToInFlightRequest[file]?.settling == false) forceFullRepull(file)
+    // The edited document can leave the active split before the next daemon pass.
+    if (file in fileToCachedHighlightingsSnapshot && file !in fileToInFlightRequest) scheduleHighlightingsUpdate(file)
   }
 
   private fun applyPendingEdits(
@@ -250,12 +267,23 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
   protected open fun clearAdditionalCache() {}
   protected open fun clearAdditionalCache(file: VirtualFile) {}
 
-  internal fun fileClosed(file: VirtualFile) = synchronized(this) {
-    fileToInFlightRequest.remove(file)?.job?.cancel()
-    fileToStampWhenRequestSent.remove(file)
-    fileToCachedHighlightingsSnapshot.remove(file)
-    fileToPendingEdits.remove(file)
-    clearAdditionalCache(file)
+  internal fun fileClosed(file: VirtualFile) {
+    val previous = synchronized(this) {
+      fileToInFlightRequest.remove(file)?.job?.cancel()
+      fileToStampWhenRequestSent.remove(file)
+      fileToPendingEdits.remove(file)
+      clearAdditionalCache(file)
+      fileToCachedHighlightingsSnapshot.remove(file)
+    }
+    // Closing a saved editor cancels its pull, not the effects of its edits on other files.
+    if (previous?.edited == true && !project.isDisposed) {
+      LspCoroutineScopeService.getInstance(project).cs.launch {
+        val tokens = constrainedReadAction(ReadConstraint.withDocumentsCommitted(project)) {
+          FileDocumentManager.getInstance().getCachedDocument(file)?.let { declarationTokens(it) }
+        }
+        if (tokens == null || tokens != previous.declarations) declarationsChanged(file)
+      }
+    }
   }
 
   internal fun forceFullRepull(file: VirtualFile, discardResults: Boolean = false) = synchronized(this) {
@@ -266,7 +294,8 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
     if (snapshot != null || running != null) {
       if (discardResults) fileToPendingEdits.remove(file)
       val retained = if (discardResults) emptyList() else snapshot?.cachedHighlightings.orEmpty()
-      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(STALE_DOC_MOD_STAMP, retained)
+      fileToCachedHighlightingsSnapshot[file] = snapshot?.copy(stamp = STALE_DOC_MOD_STAMP, cachedHighlightings = retained)
+        ?: CachedHighlightingsSnapshot(STALE_DOC_MOD_STAMP, retained)
     }
   }
 
@@ -274,9 +303,11 @@ internal abstract class LspHighlightingCache<T>(protected val project: Project) 
     const val STALE_DOC_MOD_STAMP: Long = -1L
   }
 
-  private class CachedHighlightingsSnapshot<T>(
+  private data class CachedHighlightingsSnapshot<T>(
     /** Document modification stamp for per-document pulls, PSI modification count otherwise. */
     val stamp: Long,
     val cachedHighlightings: List<LspCachedHighlighting<T>>,
+    val declarations: List<String>? = null,
+    val edited: Boolean = false,
   )
 }
