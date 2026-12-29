@@ -98,6 +98,7 @@ import com.intellij.platform.dartlsp.api.customization.LspSemanticTokensSupport
 import com.intellij.platform.dartlsp.api.customization.LspSignatureHelpSupport
 import com.intellij.platform.dartlsp.api.customization.LspTypeHierarchySupport
 import com.intellij.platform.dartlsp.api.customization.LspWorkspaceSymbolDisabled
+import com.intellij.platform.dartlsp.impl.connector.Lsp4jServerWrapperCreator
 import com.intellij.psi.PsiFile
 import com.intellij.util.execution.ParametersListUtil
 import com.intellij.util.io.URLUtil
@@ -148,9 +149,12 @@ import javax.swing.Icon
  *    `startProcess = false` tells the platform that the server is already running internally, so it only needs to connect.
  * 3. The LSP feature customizations (e.g. enabling/disabling hover support dynamically based on settings).
  */
-class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor(project, "Dart (Bridge)") {
+class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor(project, "Dart (Bridge)"), Lsp4jServerWrapperCreator {
 
     override val lsp4jServerClass: Class<out Lsp4jServer> = DartLanguageServer::class.java
+
+    override fun wrapLsp4jServer(lsp4jServer: Lsp4jServer): Lsp4jServer =
+        DartSubtypeTargets(project).wrap(lsp4jServer as DartLanguageServer)
 
     override fun createLsp4jClient(handler: LspServerNotificationsHandler): Lsp4jClient =
         DartLsp4jClient(project, handler)

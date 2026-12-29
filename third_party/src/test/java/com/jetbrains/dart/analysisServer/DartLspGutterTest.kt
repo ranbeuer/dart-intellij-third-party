@@ -36,6 +36,7 @@ import com.intellij.testFramework.fixtures.CodeInsightFixtureTestCase
 import com.intellij.testFramework.fixtures.impl.CodeInsightTestFixtureImpl
 import com.intellij.ui.UiInterceptors
 import com.intellij.ui.components.JBList
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.UIUtil
 import com.jetbrains.lang.dart.lsp.DartBridgeLspServerManager
 import com.jetbrains.lang.dart.lsp.DartLspServerSupportProvider
@@ -43,7 +44,10 @@ import com.jetbrains.lang.dart.sdk.DartConfigurable
 import com.jetbrains.lang.dart.util.DartTestUtils
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.Position
+import org.eclipse.lsp4j.TypeHierarchyPrepareParams
+import org.eclipse.lsp4j.TypeHierarchySubtypesParams
 import java.awt.event.MouseEvent
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 
 class DartLspGutterTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() {
@@ -286,6 +290,52 @@ class DartLspGutterTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() 
             editor.isDisposed && file !in opened
         }, 10)
         return show(file, context)
+    }
+
+    private fun directSubtypes(parent: VirtualFile): List<Pair<String, String>> {
+        val server = servers.single()
+        val id = server.getDocumentIdentifier(parent)
+        val result = CompletableFuture.supplyAsync({
+            val root = checkNotNull(server.sendRequestSync {
+                it.textDocumentService.prepareTypeHierarchy(TypeHierarchyPrepareParams(id, Position(0, 6)))
+            }) { "Missing hierarchy root for ${parent.name}" }.single()
+            checkNotNull(server.sendRequestSync {
+                it.textDocumentService.typeHierarchySubtypes(TypeHierarchySubtypesParams(root))
+            }) { "Missing subtype response for ${parent.name}" }.map { it.name to it.uri }.sortedBy { it.first }
+        }, AppExecutorUtil.getAppExecutorService())
+        PlatformTestUtil.waitWithEventsDispatching("subtype list", { result.isDone }, 10)
+        return result.getNow(null)
+    }
+
+    fun testRemovingOnlyOneDirectSubtypeKeepsSiblingAndNavigation() {
+        val parent = source("parent", "class Parent {}")
+        val first = source("a", "import 'parent.dart';\nclass A extends Parent {}")
+        val text = "import 'parent.dart';\nclass B extends Parent {}"
+        val second = source("b", text)
+        val editor = show(parent)
+        expect(editor, "Parent")
+        val descriptor = servers.single().descriptor
+        val target = "B" to descriptor.getFileUri(second)
+        assertEquals(listOf("A" to descriptor.getFileUri(first), target), directSubtypes(parent))
+        WriteCommandAction.runWriteCommandAction(project) { first.delete(this) }
+        val reopened = reopen(editor)
+        expect(reopened, "Parent")
+        assertEquals(listOf(target), directSubtypes(parent))
+        navigate(reopened, "Parent", second, text.indexOf("B"))
+    }
+
+    fun testValidSubtypeAfterRecreatingTheSamePath() {
+        val parent = source("parent", "class Parent {}")
+        val text = "import 'parent.dart';\nclass Child extends Parent {}"
+        val child = source("child", text)
+        val editor = show(parent)
+        expect(editor, "Parent")
+        WriteCommandAction.runWriteCommandAction(project) { child.delete(this) }
+        val restored = source("child", text)
+        val reopened = reopen(editor)
+        expect(reopened, "Parent")
+        assertEquals(listOf("Child" to servers.single().descriptor.getFileUri(restored)), directSubtypes(parent))
+        navigate(reopened, "Parent", restored, text.indexOf("Child"))
     }
 
     fun testReopenUnchangedParentAfterOnlySubtypeIsDeleted() {
