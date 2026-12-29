@@ -5,12 +5,17 @@
  */
 package com.jetbrains.lang.dart.lsp
 
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.jetbrains.lang.dart.sdk.DartConfigurable
 import org.eclipse.lsp4j.TypeHierarchyItem
+import org.eclipse.lsp4j.TypeHierarchySubtypesParams
+import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
+import org.eclipse.lsp4j.jsonrpc.messages.ResponseErrorCode
 import org.eclipse.lsp4j.services.TextDocumentService
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
@@ -32,37 +37,77 @@ internal class DartSubtypeTargets(
     private val executor: () -> Executor = { AppExecutorUtil.getAppExecutorService() },
 ) {
     fun wrap(server: DartLanguageServer): DartLanguageServer {
-        return intercept(DartLanguageServer::class.java, server, "getTextDocumentService") { service ->
-            intercept(TextDocumentService::class.java, service as TextDocumentService, "typeHierarchySubtypes") { response ->
-                @Suppress("UNCHECKED_CAST")
-                if (!project.isDisposed && DartConfigurable.isExperimentalLspFeaturesEnabled(project)) {
-                    filter(response as CompletableFuture<List<TypeHierarchyItem>>)
-                } else response
+        return intercept(DartLanguageServer::class.java, server, "getTextDocumentService") {
+            val service = server.textDocumentService
+            intercept(TextDocumentService::class.java, service, "typeHierarchySubtypes") { args ->
+                val params = args.single() as TypeHierarchySubtypesParams
+                if (enabled()) subtypes(service, params) else service.typeHierarchySubtypes(params)
             }
         }
     }
 
     // Kotlin delegation would run LSP4J's Java default methods instead of forwarding them to the RPC proxy.
-    private fun <T> intercept(type: Class<T>, original: T, name: String, transform: (Any?) -> Any?): T =
+    private fun <T> intercept(type: Class<T>, original: T, name: String, handle: (Array<out Any?>) -> Any?): T =
         type.cast(Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { proxy, method, args ->
             when (method.name) {
                 "equals" -> proxy === args?.firstOrNull()
                 "hashCode" -> System.identityHashCode(proxy)
-                else -> {
-                    val response = try {
-                        method.invoke(original, *(args ?: emptyArray()))
-                    } catch (e: InvocationTargetException) {
-                        throw e.targetException
-                    }
-                    if (method.name == name) transform(response) else response
+                name -> handle(args ?: emptyArray())
+                else -> try {
+                    method.invoke(original, *(args ?: emptyArray()))
+                } catch (e: InvocationTargetException) {
+                    throw e.targetException
                 }
             }
         })
 
-    private fun filter(request: CompletableFuture<List<TypeHierarchyItem>>): CompletableFuture<List<TypeHierarchyItem>> {
+    private fun enabled() = !project.isDisposed && DartConfigurable.isExperimentalLspFeaturesEnabled(project)
+
+    private fun subtypes(service: TextDocumentService, params: TypeHierarchySubtypesParams): CompletableFuture<List<TypeHierarchyItem>> {
         val result = CompletableFuture<List<TypeHierarchyItem>>()
-        result.whenComplete { _, _ -> if (result.isCancelled) request.cancel(true) }
-        request.thenCompose { targets ->
+        fun request(): CompletableFuture<List<TypeHierarchyItem>> {
+            val response = service.typeHierarchySubtypes(params)
+            result.whenComplete { _, _ -> if (result.isCancelled) response.cancel(true) }
+            return response
+        }
+
+        val sourceUnchanged = sourceGuard(params.item)
+        // Dart can invalidate analysis when a different file disappears. Reuse the server's opaque
+        // declaration reference once, only if its source is still current. Never replay a cancellation.
+        val response = request().exceptionallyCompose { error ->
+            val cause = (error as? CompletionException)?.cause ?: error
+            if ((cause as? ResponseErrorException)?.responseError?.code != ResponseErrorCode.ContentModified.value ||
+                sourceUnchanged == null || result.isCancelled) {
+                return@exceptionallyCompose CompletableFuture.failedFuture(cause)
+            }
+            CompletableFuture.completedFuture(Unit).thenComposeAsync({
+                if (result.isCancelled || !enabled() || !sourceUnchanged()) throw cause
+                request().thenApply { targets ->
+                    if (!enabled() || !sourceUnchanged()) throw cause
+                    targets
+                }
+            }, executor())
+        }
+        return filter(response, result)
+    }
+
+    // Never load a file or create a document just to make a request eligible for recovery.
+    private fun sourceGuard(item: TypeHierarchyItem): (() -> Boolean)? {
+        if (item.data == null) return null
+        val path = localPath(item.uri) ?: return null
+        val file = LocalFileSystem.getInstance().findFileByPathIfCached(FileUtil.toSystemIndependentName(path.toString())) ?: return null
+        val manager = FileDocumentManager.getInstance()
+        val document = manager.getCachedDocument(file) ?: return null
+        val stamp = document.modificationStamp
+        val url = file.url
+        return { file.isValid && file.url == url && manager.getCachedDocument(file) === document && document.modificationStamp == stamp }
+    }
+
+    private fun filter(
+        response: CompletableFuture<List<TypeHierarchyItem>>,
+        result: CompletableFuture<List<TypeHierarchyItem>>,
+    ): CompletableFuture<List<TypeHierarchyItem>> {
+        response.thenCompose { targets ->
             if (targets.isNullOrEmpty()) CompletableFuture.completedFuture(targets)
             else CompletableFuture.supplyAsync({
                 targets.filterNot {
@@ -78,15 +123,24 @@ internal class DartSubtypeTargets(
         return result
     }
 
-    private fun missingLocalFile(value: String?): Boolean {
-        if (value == null || !value.startsWith("file:/") || value.startsWith("file:////")) return false
+    private fun localPath(value: String?): Path? {
+        if (value == null || !value.startsWith("file:/") || value.startsWith("file:////")) return null
         return try {
             val uri = URI.create(value)
-            if (uri.rawAuthority != null || uri.query != null || uri.fragment != null) return false
+            if (uri.rawAuthority != null || uri.query != null || uri.fragment != null) return null
+            Path.of(uri).takeIf { it.isAbsolute && it.normalize() == it }
+        } catch (_: IllegalArgumentException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+    }
+
+    private fun missingLocalFile(value: String?): Boolean {
+        val path = localPath(value) ?: return false
+        return try {
             // Missing on disk is not enough: an unsaved editor may still own a valid virtual file.
-            val path = Path.of(uri)
-            path.isAbsolute && path.normalize() == path && Files.notExists(path, LinkOption.NOFOLLOW_LINKS) &&
-                LocalFileSystem.getInstance().findFileByNioFile(path)?.isValid != true
+            Files.notExists(path, LinkOption.NOFOLLOW_LINKS) && LocalFileSystem.getInstance().findFileByNioFile(path)?.isValid != true
         } catch (_: IllegalArgumentException) {
             false
         } catch (_: SecurityException) {

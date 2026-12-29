@@ -6,6 +6,7 @@
 package com.jetbrains.lang.dart.lsp
 
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.testFramework.PlatformTestUtil
@@ -19,6 +20,9 @@ import org.eclipse.lsp4j.Range
 import org.eclipse.lsp4j.SymbolKind
 import org.eclipse.lsp4j.TypeHierarchyItem
 import org.eclipse.lsp4j.TypeHierarchySubtypesParams
+import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
+import org.eclipse.lsp4j.jsonrpc.messages.ResponseError
+import org.eclipse.lsp4j.jsonrpc.messages.ResponseErrorCode
 import org.eclipse.lsp4j.services.TextDocumentService
 import java.lang.reflect.Proxy
 import java.nio.file.Files
@@ -36,8 +40,9 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
     private val custom = CompletableFuture<Any>()
     private var notifications = 0
     private var getters = 0
-    private var calls = 0
+    @Volatile private var calls = 0
     private lateinit var dir: Path
+    private lateinit var parentDocument: Document
     private var enabled = false
 
     override fun setUp() {
@@ -177,6 +182,156 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
         } catch (e: CompletionException) {
             assertSame(failure, e.cause)
         }
+    }
+
+    private fun contentModified() = ResponseErrorException(
+        ResponseError(ResponseErrorCode.ContentModified, "Document was modified before operation completed", null)
+    )
+
+    private fun openParent() {
+        val path = Files.writeString(dir.resolve("parent.dart"), "class Anchor {}\nclass Sentinel extends Anchor {}\nclass Parent {}")
+        val file = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)) { "Missing parent file" }
+        parentDocument = checkNotNull(FileDocumentManager.getInstance().getDocument(file)) { "Missing parent document" }
+        params.item.uri = file.url
+        params.item.data = mapOf("ref" to "anchor")
+        params.item.name = "Anchor"
+        params.item.selectionRange = Range(Position(0, 6), Position(0, 12))
+    }
+
+    fun testContentModifiedRecoversSurvivingSubtypeAndStillFiltersDeletedFiles() {
+        openParent()
+        val sentinel = TypeHierarchyItem("Sentinel", SymbolKind.Class, params.item.uri, range, Range(Position(1, 6), Position(1, 14)))
+        val deleted = target(dir.resolve("child.dart").toUri().toString())
+        val first = pending
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        pending = CompletableFuture.completedFuture(listOf(deleted, sentinel))
+        first.completeExceptionally(contentModified())
+        await(result)
+        assertEquals(2, calls)
+        assertSame(sentinel, result.getNow(null).single())
+        assertEquals(1, getters)
+    }
+
+    fun testRepeatedContentModifiedIsNotAnEmptySuccessOrAnUnboundedLoop() {
+        openParent()
+        val first = pending
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        val last = contentModified()
+        pending = CompletableFuture.failedFuture(last)
+        first.completeExceptionally(CompletionException(contentModified()))
+        await(result)
+        assertEquals(2, calls)
+        assertSame(last, result.handle { _, failure -> failure }.getNow(null))
+    }
+
+    fun testChangedParentDoesNotReplayAnObsoletePosition() {
+        openParent()
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        WriteCommandAction.runWriteCommandAction(project) { parentDocument.insertString(0, "// moved\n") }
+        val failure = contentModified()
+        pending.completeExceptionally(failure)
+        await(result)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+        assertEquals(1, calls)
+    }
+
+    fun testParentEditedWhileRecoveryIsQueuedDoesNotReplay() {
+        openParent()
+        val queue = mutableListOf<Runnable>()
+        val text = server(DartSubtypeTargets(project) { Executor { queue.add(it) } }).textDocumentService
+        val result = text.typeHierarchySubtypes(params)
+        val failure = contentModified()
+        pending.completeExceptionally(failure)
+        WriteCommandAction.runWriteCommandAction(project) { parentDocument.insertString(0, "// moved\n") }
+        queue.single().run()
+        assertEquals(1, calls)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+    }
+
+    fun testParentEditedDuringRecoveryCannotReturnObsoleteTargets() {
+        openParent()
+        val first = pending
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        val failure = contentModified()
+        pending = CompletableFuture()
+        first.completeExceptionally(failure)
+        PlatformTestUtil.waitWithEventsDispatching("Replacement request", { calls == 2 || result.isDone }, 5)
+        assertEquals(2, calls)
+        WriteCommandAction.runWriteCommandAction(project) { parentDocument.insertString(0, "// moved\n") }
+        pending.complete(listOf(target(params.item.uri)))
+        await(result)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+    }
+
+    fun testRenamedParentDoesNotReplayTheOldUri() {
+        openParent()
+        val text = server().textDocumentService
+        val result = text.typeHierarchySubtypes(params)
+        val file = checkNotNull(FileDocumentManager.getInstance().getFile(parentDocument)) { "Missing source file" }
+        WriteCommandAction.runWriteCommandAction(project) { file.rename(this, "renamed.dart") }
+        val failure = contentModified()
+        pending.completeExceptionally(failure)
+        await(result)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+        assertEquals(1, calls)
+    }
+
+    fun testMissingServerReferenceDoesNotTriggerRecovery() {
+        openParent()
+        params.item.data = null
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        val failure = contentModified()
+        pending.completeExceptionally(failure)
+        await(result)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+        assertEquals(1, calls)
+    }
+
+    fun testCancelledRequestCodeDoesNotTriggerRecovery() {
+        openParent()
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        val failure = ResponseErrorException(ResponseError(ResponseErrorCode.RequestCancelled, "cancelled", null))
+        pending.completeExceptionally(failure)
+        await(result)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+        assertEquals(1, calls)
+    }
+
+    fun testDisabledWhileRecoveringDoesNotSendAnotherRequest() {
+        openParent()
+        val queue = mutableListOf<Runnable>()
+        val text = server(DartSubtypeTargets(project) { Executor { queue.add(it) } }).textDocumentService
+        val result = text.typeHierarchySubtypes(params)
+        val failure = contentModified()
+        pending.completeExceptionally(failure)
+        DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
+        queue.single().run()
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+        assertEquals(1, calls)
+    }
+
+    fun testCancellationReachesReplacementRequest() {
+        openParent()
+        val first = pending
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        pending = CompletableFuture()
+        first.completeExceptionally(contentModified())
+        PlatformTestUtil.waitWithEventsDispatching("Replacement request", { calls == 2 || result.isDone }, 5)
+        assertEquals(2, calls)
+        assertTrue(result.cancel(true))
+        await(pending)
+        assertTrue(pending.isCancelled)
+    }
+
+    fun testCancellationBeforeRecoveryPreventsAnotherRequest() {
+        openParent()
+        val queue = mutableListOf<Runnable>()
+        val text = server(DartSubtypeTargets(project) { Executor { queue.add(it) } }).textDocumentService
+        val result = text.typeHierarchySubtypes(params)
+        pending.completeExceptionally(contentModified())
+        assertTrue(result.cancel(true))
+        queue.single().run()
+        assertEquals(1, calls)
     }
 
     fun testCancellationBothWays() {
