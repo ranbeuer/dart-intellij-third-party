@@ -68,6 +68,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class DartGotoImplementationTest extends CodeInsightFixtureTestCase {
     private DartBridgeLspServerManager bridge;
@@ -324,6 +325,42 @@ public class DartGotoImplementationTest extends CodeInsightFixtureTestCase {
         }
     }
 
+    // Opening worker.dart triggers the same RPC at Worker.work that the action sends at the call site.
+    // Observe that first reply before attaching the action listener, without issuing an extra request.
+    private void startBridgeAndAwaitWorkerGutter(String sourceUri) {
+        final var das = DartAnalysisServerService.getInstance(getProject());
+        final var declarationRequest = new AtomicReference<String>();
+        final var answered = new AtomicBoolean();
+        final RequestListener requestListener = json -> {
+            final var request = JsonParser.parseString(json).getAsJsonObject();
+            if (!request.has("method") || !"lsp.handle".equals(request.get("method").getAsString())) return;
+            final var message = request.getAsJsonObject("params").getAsJsonObject("lspMessage");
+            if (!message.has("method") || !"textDocument/implementation".equals(message.get("method").getAsString())) return;
+            final var params = message.getAsJsonObject("params");
+            final var position = params.getAsJsonObject("position");
+            if (sourceUri.equals(params.getAsJsonObject("textDocument").get("uri").getAsString()) &&
+                position.get("line").getAsInt() == 0 &&
+                position.get("character").getAsInt() == "abstract class Worker { void ".length()) {
+                declarationRequest.set(request.get("id").getAsString());
+            }
+        };
+        final ResponseListener responseListener = json -> {
+            final var response = JsonParser.parseString(json).getAsJsonObject();
+            if (response.has("id") && response.get("id").getAsString().equals(declarationRequest.get())) {
+                answered.set(true);
+            }
+        };
+        das.addRequestListener(requestListener);
+        das.addResponseListener(responseListener);
+        try {
+            startBridge();
+            PlatformTestUtil.waitWithEventsDispatching("Initial Worker.work gutter response", answered::get, 10);
+        } finally {
+            das.removeResponseListener(responseListener);
+            das.removeRequestListener(requestListener);
+        }
+    }
+
     public void testResolvedMethodCallAtIdentifierEndUsesAdjustedCaret() {
         final boolean previous = DartConfigurable.isExperimentalLspFeaturesEnabled(getProject());
         try {
@@ -336,7 +373,7 @@ public class DartGotoImplementationTest extends CodeInsightFixtureTestCase {
             final var reference = file.findReferenceAt(myFixture.getCaretOffset() - 1);
             assertNotNull(reference);
             assertNull("DartResolver is bypassed when LSP navigation is enabled", reference.resolve());
-            startBridge();
+            startBridgeAndAwaitWorkerGutter(new DartLspServerDescriptor(getProject()).getFileUri(file.getVirtualFile()));
 
             final var das = DartAnalysisServerService.getInstance(getProject());
             final var requests = new CopyOnWriteArrayList<JsonObject>();
