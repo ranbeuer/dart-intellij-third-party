@@ -19,7 +19,6 @@ import com.intellij.openapi.ui.popup.JBPopupFactory;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.util.NlsContexts;
 import com.intellij.openapi.vfs.VirtualFile;
-import com.intellij.openapi.wm.IdeFocusManager;
 import com.intellij.psi.PsiDocumentManager;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.search.FileTypeIndex;
@@ -40,6 +39,8 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import javax.swing.*;
+import javax.swing.border.Border;
+import javax.swing.border.CompoundBorder;
 import javax.swing.border.LineBorder;
 import java.awt.Color;
 import java.util.List;
@@ -130,13 +131,13 @@ public abstract class AbstractDartFileProcessingAction extends AnAction implemen
   }
 
   public static void showHintLater(final @NotNull Editor editor, final @NotNull @NlsContexts.HintText String text, final boolean error) {
-    // Wait for focus to settle: when the action ran under a modal progress dialog (e.g. Sort Members over LSP),
-    // focus returns to the editor only after the dialog closes, and a hint shown before that is hidden at once.
-    ApplicationManager.getApplication().invokeLater(() -> IdeFocusManager.getGlobalInstance().doWhenFocusSettlesDown(() -> {
+    // ModalityState.nonModal(): when the action ran under a modal progress dialog (e.g. Sort Members over LSP),
+    // the hint is shown only after the dialog has closed.
+    ApplicationManager.getApplication().invokeLater(() -> {
       if (editor.isDisposed() || !editor.getComponent().isShowing()) return;
       final JComponent label = error ? HintUtil.createErrorLabel(text) : HintUtil.createInformationLabel(text);
       final Color fillColor = label.getBackground();
-      final Color borderColor = label.getBorder() instanceof LineBorder line ? line.getLineColor() : JBColor.border();
+      final Color borderColor = findLineBorderColor(label.getBorder());
       // The balloon paints the background, border and insets.
       label.setBorder(null);
       UIUtil.setNotOpaqueRecursively(label);
@@ -159,9 +160,29 @@ public abstract class AbstractDartFileProcessingAction extends AnAction implemen
       final Timer timer = new Timer(HINT_TIMEOUT_MS, e -> balloon.hide());
       timer.setRepeats(false);
       Disposer.register(balloon, timer::stop);
+      final Project project = editor.getProject();
+      if (project != null) {
+        // Closing the project hides the balloon and stops its timer.
+        Disposer.register(project, balloon);
+      }
       balloon.show(JBPopupFactory.getInstance().guessBestPopupLocation(editor), Balloon.Position.below);
       timer.start();
-    }, ModalityState.nonModal()), ModalityState.nonModal(), o -> editor.isDisposed() || !editor.getComponent().isShowing());
+    }, ModalityState.nonModal(), o -> editor.isDisposed() || !editor.getComponent().isShowing());
+  }
+
+  /** Color of the (possibly nested in a {@link CompoundBorder}) {@link LineBorder} of a hint label. */
+  private static @NotNull Color findLineBorderColor(final @Nullable Border border) {
+    final Color color = findLineBorderColorOrNull(border);
+    return color != null ? color : JBColor.border();
+  }
+
+  private static @Nullable Color findLineBorderColorOrNull(final @Nullable Border border) {
+    if (border instanceof LineBorder line) return line.getLineColor();
+    if (border instanceof CompoundBorder compound) {
+      final Color outer = findLineBorderColorOrNull(compound.getOutsideBorder());
+      return outer != null ? outer : findLineBorderColorOrNull(compound.getInsideBorder());
+    }
+    return null;
   }
 
   protected static @NotNull List<VirtualFile> getApplicableVirtualFiles(final @NotNull Project project,

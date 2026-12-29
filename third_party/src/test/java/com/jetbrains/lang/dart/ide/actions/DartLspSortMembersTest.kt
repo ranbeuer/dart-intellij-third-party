@@ -5,12 +5,24 @@
  */
 package com.jetbrains.lang.dart.ide.actions
 
+import com.intellij.ide.util.PropertiesComponent
 import com.intellij.openapi.progress.ProgressManager
 import com.jetbrains.lang.dart.DartCodeInsightFixtureTestCase
 import com.jetbrains.lang.dart.sdk.DartConfigurable
 import com.jetbrains.lang.dart.sdk.DartSdk
 
 class DartLspSortMembersTest : DartCodeInsightFixtureTestCase() {
+
+    override fun tearDown() {
+        try {
+            // Light fixtures share the project: don't leak the experimental LSP flag to other tests.
+            PropertiesComponent.getInstance(project).unsetValue("dart.lsp.experimental.enabled")
+        } catch (e: Throwable) {
+            addSuppressedException(e)
+        } finally {
+            super.tearDown()
+        }
+    }
 
     fun testLegacyPathWhenExperimentalLspIsOff() {
         DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)

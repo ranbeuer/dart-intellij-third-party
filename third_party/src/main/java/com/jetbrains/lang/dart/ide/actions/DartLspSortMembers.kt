@@ -5,16 +5,18 @@
  */
 package com.jetbrains.lang.dart.ide.actions
 
-import com.intellij.openapi.application.ReadAction
-import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.progress.util.ProgressIndicatorUtils
+import com.intellij.openapi.util.Computable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.platform.dartlsp.api.LspServer.Companion.DEFAULT_REQUEST_TIMEOUT_MS
 import com.intellij.platform.dartlsp.api.LspServerManager
+import com.intellij.platform.dartlsp.api.LspServerState
 import com.intellij.platform.dartlsp.impl.LspServerImpl
 import com.intellij.platform.dartlsp.impl.util.LspWorkspaceEditApplier
 import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.concurrency.annotations.RequiresEdt
 import com.jetbrains.lang.dart.logging.PluginLogger
 import com.jetbrains.lang.dart.lsp.DartLspServerSupportProvider
@@ -28,8 +30,12 @@ import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.Range
 import org.eclipse.lsp4j.WorkspaceEdit
 import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Runs Dart's `source.sortMembers` over LSP (#716).
@@ -40,6 +46,10 @@ import java.util.concurrent.ExecutionException
  * `workspace/executeCommand` request itself, so it can tell "already sorted" (no edit, no error) from "failed" (error).
  *
  * The edit is captured instead of applied, so callers apply it inside their own command (single undo step).
+ *
+ * Note: this couples to internal `platform-lsp` APIs ([LspServerImpl], `nextApplyEditHandler`, `lsp4jServer`,
+ * [LspWorkspaceEditApplier]). `intellij-community` has no generic source-action runner; retiring `platform-lsp` needs an
+ * upstream API for capturing a command-triggered `WorkspaceEdit` with error reporting.
  */
 object DartLspSortMembers {
   private val LOG = PluginLogger.createLogger(DartLspSortMembers::class.java)
@@ -65,7 +75,7 @@ object DartLspSortMembers {
   private fun findServer(project: Project): LspServerImpl? =
     LspServerManager.getInstance(project)
       .getServersForProvider(DartLspServerSupportProvider::class.java)
-      .firstOrNull() as? LspServerImpl
+      .firstOrNull { it.state == LspServerState.Running } as? LspServerImpl
 
   /**
    * Asks the server to sort the members of [file] and returns the resulting edit without applying it.
@@ -95,8 +105,8 @@ object DartLspSortMembers {
   }
 
   private fun executeCommand(server: LspServerImpl, command: Command): Result {
-    var capturedEdit: WorkspaceEdit? = null
-    val handler: (WorkspaceEdit) -> Unit = { capturedEdit = it }
+    val capturedEdit = AtomicReference<WorkspaceEdit?>()
+    val handler: (WorkspaceEdit) -> Unit = { capturedEdit.set(it) }
     val handlers = server.serverNotificationsHandler
     handlers.nextApplyEditHandler = handler
 
@@ -105,41 +115,70 @@ object DartLspSortMembers {
     try {
       // The server sends `workspace/applyEdit` and waits for our answer before it answers `executeCommand`,
       // so once `future` completes, the edit (if any) has been captured.
-      try {
-        @Suppress("UsagesOfObsoleteApi")
-        ProgressIndicatorUtils.awaitWithCheckCanceled(future, ProgressManager.getInstance().progressIndicator)
-      }
-      catch (e: RuntimeException) {
-        // awaitWithCheckCanceled rethrows a failed future as RuntimeException(ExecutionException);
-        // let `future.get()` below report it. Cancellation (or anything else) propagates as is.
-        if (e is ProcessCanceledException || !future.isCompletedExceptionally) throw e
-      }
-      future.get()
+      awaitBounded(future)
     }
     catch (e: ExecutionException) {
       val error = (e.cause as? ResponseErrorException)?.responseError
       LOG.info("${command.command} failed: ${error?.code} ${error?.message ?: e.cause}")
       return Result.Failed(error?.message ?: e.cause?.message)
     }
+    catch (_: CancellationException) {
+      return Result.Failed("${command.command} was cancelled")
+    }
+    catch (_: TimeoutException) {
+      future.cancel(true)
+      return Result.Failed("${command.command} timed out")
+    }
     finally {
-      if (!future.isDone) {
-        // Cancelled: swallow a late `workspace/applyEdit` instead of letting the default handler apply it.
+      val abandoned = !future.isDone || future.isCancelled
+      if (abandoned && capturedEdit.get() == null && handlers.nextApplyEditHandler === handler) {
+        // Cancelled or timed out before the edit arrived: swallow a late `workspace/applyEdit` instead of letting the
+        // default handler apply it. Our future may never complete (or completed through our own cancel), so drop the
+        // discard handler after a bounded delay. If the edit was already captured, the handler was consumed, so nothing
+        // is installed and another action's `workspace/applyEdit` cannot be swallowed.
         val discard: (WorkspaceEdit) -> Unit = {}
         handlers.nextApplyEditHandler = discard
-        future.whenComplete { _, _ -> if (handlers.nextApplyEditHandler === discard) handlers.nextApplyEditHandler = null }
+        AppExecutorUtil.getAppScheduledExecutorService().schedule(
+          { if (handlers.nextApplyEditHandler === discard) handlers.nextApplyEditHandler = null },
+          DEFAULT_REQUEST_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
       }
       else if (handlers.nextApplyEditHandler === handler) {
         handlers.nextApplyEditHandler = null
       }
     }
 
-    val edit = capturedEdit ?: return Result.NoChange
+    val edit = capturedEdit.get() ?: return Result.NoChange
     return toResult(server, edit)
+  }
+
+  /**
+   * Waits for [future] for at most [DEFAULT_REQUEST_TIMEOUT_MS], checking for cancellation of the current progress.
+   * Cancels [future] if the progress is cancelled. Throws [ExecutionException], [CancellationException] or [TimeoutException].
+   */
+  private fun awaitBounded(future: CompletableFuture<*>) {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DEFAULT_REQUEST_TIMEOUT_MS.toLong())
+    while (true) {
+      try {
+        ProgressManager.checkCanceled()
+      }
+      catch (e: Throwable) {
+        future.cancel(true)
+        throw e
+      }
+      try {
+        future.get(50, TimeUnit.MILLISECONDS)
+        return
+      }
+      catch (e: TimeoutException) {
+        if (System.nanoTime() >= deadline) throw e
+      }
+    }
   }
 
   private fun toResult(server: LspServerImpl, edit: WorkspaceEdit): Result {
     if (edit.changes.isNullOrEmpty() && edit.documentChanges.isNullOrEmpty()) return Result.NoChange
-    val applier = ReadAction.compute<LspWorkspaceEditApplier?, RuntimeException> { LspWorkspaceEditApplier.create(server, edit) }
+    val applier = ApplicationManager.getApplication().runReadAction(
+      Computable<LspWorkspaceEditApplier?> { LspWorkspaceEditApplier.create(server, edit) })
                   ?: return Result.Failed("Cannot apply the server's edit")
     return Result.Edit(applier)
   }

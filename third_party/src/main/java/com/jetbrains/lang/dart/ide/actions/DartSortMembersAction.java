@@ -123,7 +123,14 @@ public class DartSortMembersAction extends AbstractDartFileProcessingAction {
       }
     }
 
-    final List<DartLspSortMembers.Result.Edit> edits = new ArrayList<>();
+    // Record the stamps so that edits for documents changed while the server computed them (stale offsets) are dropped.
+    final Map<VirtualFile, Long> stamps = new HashMap<>();
+    for (VirtualFile file : dartFiles) {
+      final Document document = fileDocumentManager.getDocument(file);
+      stamps.put(file, document != null ? document.getModificationStamp() : file.getModificationStamp());
+    }
+
+    final Map<VirtualFile, DartLspSortMembers.Result.Edit> edits = new HashMap<>();
     final boolean ok = ProgressManager.getInstance().runProcessWithProgressSynchronously(() -> {
       double fraction = 0.0;
       for (final VirtualFile virtualFile : dartFiles) {
@@ -140,15 +147,22 @@ public class DartSortMembersAction extends AbstractDartFileProcessingAction {
 
         // Files with parse errors or already sorted are skipped, as in the legacy path.
         if (DartLspSortMembers.computeEdit(project, virtualFile) instanceof DartLspSortMembers.Result.Edit edit) {
-          edits.add(edit);
+          edits.put(virtualFile, edit);
         }
       }
     }, DartBundle.message("action.Dart.DartSortMembers.progress.title"), true, project);
 
     if (ok && !edits.isEmpty()) {
       CommandProcessor.getInstance().executeCommand(project, () -> {
-        for (DartLspSortMembers.Result.Edit edit : edits) {
-          edit.apply();
+        for (Map.Entry<VirtualFile, DartLspSortMembers.Result.Edit> entry : edits.entrySet()) {
+          final VirtualFile file = entry.getKey();
+          final Document document = fileDocumentManager.getDocument(file);
+          final long stamp = document != null ? document.getModificationStamp() : file.getModificationStamp();
+          if (stamp != stamps.get(file)) {
+            LOG.info("Skipping sort members edit for " + file.getPath() + ": the file changed meanwhile");
+            continue;
+          }
+          entry.getValue().apply();
         }
       }, DartBundle.message("action.Dart.DartSortMembers.text"), null);
     }
