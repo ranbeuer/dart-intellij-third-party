@@ -6,10 +6,12 @@
 package com.jetbrains.lang.dart.ide.actions
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.platform.dartlsp.api.LspServer
 import com.intellij.platform.dartlsp.api.LspServer.Companion.DEFAULT_REQUEST_TIMEOUT_MS
 import com.intellij.platform.dartlsp.api.LspServerManager
 import com.intellij.platform.dartlsp.api.LspServerState
@@ -24,7 +26,6 @@ import com.jetbrains.lang.dart.sdk.DartConfigurable
 import org.eclipse.lsp4j.CodeActionContext
 import org.eclipse.lsp4j.CodeActionParams
 import org.eclipse.lsp4j.CodeActionTriggerKind
-import org.eclipse.lsp4j.Command
 import org.eclipse.lsp4j.ExecuteCommandParams
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.Range
@@ -85,6 +86,26 @@ object DartLspSortMembers {
   @RequiresBackgroundThread
   fun computeEdit(project: Project, file: VirtualFile): Result {
     val server = findServer(project) ?: return Result.Failed("Dart LSP server is not running")
+    val handlers = server.serverNotificationsHandler
+    val slot = object : ApplyEditSlot {
+      override var handler: ((WorkspaceEdit) -> Unit)?
+        get() = handlers.nextApplyEditHandler
+        set(value) {
+          handlers.nextApplyEditHandler = value
+        }
+    }
+    return computeEdit(server, file, slot) { server.lsp4jServer.workspaceService.executeCommand(it) }
+  }
+
+  /** [computeEdit] against any [LspServer]; [executeCommand] sends `workspace/executeCommand`. Visible for testing. */
+  @RequiresBackgroundThread
+  internal fun computeEdit(
+    server: LspServer,
+    file: VirtualFile,
+    slot: ApplyEditSlot,
+    timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS.toLong(),
+    executeCommand: (ExecuteCommandParams) -> CompletableFuture<*>,
+  ): Result {
     if (!file.isInLocalFileSystem) return Result.Failed("Not a local file")
 
     val params = CodeActionParams(
@@ -101,62 +122,96 @@ object DartLspSortMembers {
     if (inlineEdit != null && inlineEdit != WorkspaceEdit()) return toResult(server, inlineEdit)
 
     val command = action.command ?: return Result.Failed("Code action has neither edit nor command")
-    return executeCommand(server, command)
+    return when (val outcome = runCommand(command.command, slot, timeoutMs) {
+      executeCommand(ExecuteCommandParams(command.command, command.arguments))
+    }) {
+      is CommandOutcome.Failed -> Result.Failed(outcome.reason)
+      CommandOutcome.NoEdit -> Result.NoChange
+      is CommandOutcome.Captured -> toResult(server, outcome.edit)
+    }
   }
 
-  private fun executeCommand(server: LspServerImpl, command: Command): Result {
+  /** Where the server's next `workspace/applyEdit` goes; the handler is consumed (reset to `null`) when used. */
+  internal interface ApplyEditSlot {
+    var handler: ((WorkspaceEdit) -> Unit)?
+  }
+
+  internal sealed interface CommandOutcome {
+    data class Captured(val edit: WorkspaceEdit) : CommandOutcome
+    data object NoEdit : CommandOutcome
+    data class Failed(val reason: String?) : CommandOutcome
+  }
+
+  /**
+   * Sends a command with [send] and waits for it, capturing the `workspace/applyEdit` the server sends meanwhile via [slot].
+   * Independent of [LspServerImpl] for testing.
+   */
+  internal fun runCommand(
+    commandName: String,
+    slot: ApplyEditSlot,
+    timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS.toLong(),
+    discardDelayMs: Long = DEFAULT_REQUEST_TIMEOUT_MS.toLong(),
+    send: () -> CompletableFuture<*>,
+  ): CommandOutcome {
     val capturedEdit = AtomicReference<WorkspaceEdit?>()
     val handler: (WorkspaceEdit) -> Unit = { capturedEdit.set(it) }
-    val handlers = server.serverNotificationsHandler
-    handlers.nextApplyEditHandler = handler
+    slot.handler = handler
 
-    val future: CompletableFuture<Any?> =
-      server.lsp4jServer.workspaceService.executeCommand(ExecuteCommandParams(command.command, command.arguments))
+    val future = try {
+      send()
+    }
+    catch (e: Throwable) {
+      if (slot.handler === handler) slot.handler = null
+      throw e
+    }
     try {
       // The server sends `workspace/applyEdit` and waits for our answer before it answers `executeCommand`,
       // so once `future` completes, the edit (if any) has been captured.
-      awaitBounded(future)
+      awaitBounded(future, timeoutMs)
     }
     catch (e: ExecutionException) {
       val error = (e.cause as? ResponseErrorException)?.responseError
-      LOG.info("${command.command} failed: ${error?.code} ${error?.message ?: e.cause}")
-      return Result.Failed(error?.message ?: e.cause?.message)
+      LOG.info("$commandName failed: ${error?.code} ${error?.message ?: e.cause}")
+      return CommandOutcome.Failed(error?.message ?: e.cause?.message)
     }
-    catch (_: CancellationException) {
-      return Result.Failed("${command.command} was cancelled")
+    catch (e: CancellationException) {
+      // ProcessCanceledException extends CancellationException: the user cancelled, so propagate it.
+      if (e is ProcessCanceledException) throw e
+      // The request was cancelled from elsewhere (e.g. the server or bridge stopped).
+      return CommandOutcome.Failed("$commandName was cancelled")
     }
     catch (_: TimeoutException) {
       future.cancel(true)
-      return Result.Failed("${command.command} timed out")
+      return CommandOutcome.Failed("$commandName timed out")
     }
     finally {
       val abandoned = !future.isDone || future.isCancelled
-      if (abandoned && capturedEdit.get() == null && handlers.nextApplyEditHandler === handler) {
+      if (abandoned && capturedEdit.get() == null && slot.handler === handler) {
         // Cancelled or timed out before the edit arrived: swallow a late `workspace/applyEdit` instead of letting the
         // default handler apply it. Our future may never complete (or completed through our own cancel), so drop the
         // discard handler after a bounded delay. If the edit was already captured, the handler was consumed, so nothing
         // is installed and another action's `workspace/applyEdit` cannot be swallowed.
         val discard: (WorkspaceEdit) -> Unit = {}
-        handlers.nextApplyEditHandler = discard
+        slot.handler = discard
         AppExecutorUtil.getAppScheduledExecutorService().schedule(
-          { if (handlers.nextApplyEditHandler === discard) handlers.nextApplyEditHandler = null },
-          DEFAULT_REQUEST_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+          { if (slot.handler === discard) slot.handler = null },
+          discardDelayMs, TimeUnit.MILLISECONDS)
       }
-      else if (handlers.nextApplyEditHandler === handler) {
-        handlers.nextApplyEditHandler = null
+      else if (slot.handler === handler) {
+        slot.handler = null
       }
     }
 
-    val edit = capturedEdit.get() ?: return Result.NoChange
-    return toResult(server, edit)
+    val edit = capturedEdit.get() ?: return CommandOutcome.NoEdit
+    return CommandOutcome.Captured(edit)
   }
 
   /**
-   * Waits for [future] for at most [DEFAULT_REQUEST_TIMEOUT_MS], checking for cancellation of the current progress.
+   * Waits for [future] for at most [timeoutMs], checking for cancellation of the current progress.
    * Cancels [future] if the progress is cancelled. Throws [ExecutionException], [CancellationException] or [TimeoutException].
    */
-  private fun awaitBounded(future: CompletableFuture<*>) {
-    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DEFAULT_REQUEST_TIMEOUT_MS.toLong())
+  internal fun awaitBounded(future: CompletableFuture<*>, timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS.toLong()) {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
     while (true) {
       try {
         ProgressManager.checkCanceled()
@@ -175,7 +230,7 @@ object DartLspSortMembers {
     }
   }
 
-  private fun toResult(server: LspServerImpl, edit: WorkspaceEdit): Result {
+  private fun toResult(server: LspServer, edit: WorkspaceEdit): Result {
     if (edit.changes.isNullOrEmpty() && edit.documentChanges.isNullOrEmpty()) return Result.NoChange
     val applier = ApplicationManager.getApplication().runReadAction(
       Computable<LspWorkspaceEditApplier?> { LspWorkspaceEditApplier.create(server, edit) })
