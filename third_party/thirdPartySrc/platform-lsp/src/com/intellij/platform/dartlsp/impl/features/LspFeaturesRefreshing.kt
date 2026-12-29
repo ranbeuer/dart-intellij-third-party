@@ -1,5 +1,4 @@
 // Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
-// IJPL-255205 (e7be2e98): remove this backport when the upstream marker implementation is synced.
 package com.intellij.platform.dartlsp.impl.features
 
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer

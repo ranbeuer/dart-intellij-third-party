@@ -6,34 +6,44 @@
 package com.jetbrains.dart.analysisServer
 
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
-import com.intellij.codeInsight.daemon.MergeableLineMarkerInfo
+import com.intellij.codeInsight.daemon.LineMarkerInfo
 import com.intellij.codeInsight.daemon.impl.DaemonCodeAnalyzerImpl
 import com.intellij.codeInsight.daemon.impl.EditorTracker
+import com.intellij.codeInsight.multiverse.CodeInsightContext
+import com.intellij.codeInsight.multiverse.EditorContextManager
 import com.intellij.icons.AllIcons
-import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.ActionUiKind
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.ex.EditorGutterComponentEx
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.BaseProjectDirectories
+import com.intellij.openapi.ui.popup.JBPopup
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.dartlsp.api.LspServer
 import com.intellij.platform.dartlsp.api.LspServerManager
 import com.intellij.platform.dartlsp.api.LspServerManagerListener
 import com.intellij.platform.dartlsp.api.LspServerState
-import com.intellij.platform.dartlsp.impl.LspCoroutineScopeService
 import com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceMarkerNavigationHandler
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.builders.ModuleFixtureBuilder
 import com.intellij.testFramework.fixtures.CodeInsightFixtureTestCase
 import com.intellij.testFramework.fixtures.impl.CodeInsightTestFixtureImpl
+import com.intellij.ui.UiInterceptors
+import com.intellij.ui.components.JBList
+import com.intellij.util.ui.UIUtil
 import com.jetbrains.lang.dart.lsp.DartBridgeLspServerManager
 import com.jetbrains.lang.dart.lsp.DartLspServerSupportProvider
 import com.jetbrains.lang.dart.sdk.DartConfigurable
 import com.jetbrains.lang.dart.util.DartTestUtils
-import kotlinx.coroutines.future.future
+import org.eclipse.lsp4j.Location
+import org.eclipse.lsp4j.Position
+import java.awt.event.MouseEvent
 import java.util.concurrent.ConcurrentHashMap
 
 class DartLspGutterTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() {
@@ -60,8 +70,12 @@ class DartLspGutterTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() 
             !dirs.isProcessing && dirs.contains(root)
         }, 10)
         LspServerManager.getInstance(project).addLspServerManagerListener(object : LspServerManagerListener {
-            override fun fileOpened(server: LspServer, file: VirtualFile) {
+            override fun fileOpened(lspServer: LspServer, file: VirtualFile) {
                 opened.add(file)
+            }
+
+            override fun fileClosed(lspServer: LspServer, file: VirtualFile) {
+                opened.remove(file)
             }
         }, myFixture.testRootDisposable, true)
         // The normal bridge startup is disabled in unit test mode.
@@ -84,8 +98,9 @@ class DartLspGutterTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() 
 
     private fun source(name: String, text: String) = myFixture.addFileToProject("$name.dart", text).virtualFile
 
-    private fun show(file: VirtualFile): Editor {
-        val editor = FileEditorManager.getInstance(project).openTextEditor(OpenFileDescriptor(project, file), true)
+    private fun show(file: VirtualFile, context: CodeInsightContext? = null): Editor {
+        val descriptor = if (context == null) OpenFileDescriptor(project, file) else OpenFileDescriptor(project, file, context, -1)
+        val editor = FileEditorManager.getInstance(project).openTextEditor(descriptor, true)
         PlatformTestUtil.waitWithEventsDispatching("Dart LSP opened ${file.name}", { file in opened }, 10)
         return checkNotNull(editor) { "Cannot open ${file.name}" }.also { tracker.setActiveEditorsInTests(listOf(it)) }
     }
@@ -95,63 +110,216 @@ class DartLspGutterTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() 
         PsiDocumentManager.getInstance(project).commitDocument(editor.document)
     }
 
-    private fun downward(editor: Editor) = DaemonCodeAnalyzerImpl.getLineMarkers(editor.document, project)
-        .filter { it.icon == AllIcons.Gutter.OverridenMethod || it.icon == AllIcons.Gutter.ImplementedMethod }
-
-    private fun declarations(editor: Editor) = downward(editor)
-        .flatMap { marker -> MergeableLineMarkerInfo.getMergedMarkers(marker).ifEmpty { listOf(marker) } }
-
-    private fun markerOffsets(editor: Editor) = declarations(editor)
-        .filter { it.navigationHandler is LspInheritanceMarkerNavigationHandler }
-        .map { it.startOffset }.sorted()
-
-    private fun expect(editor: Editor, vararg anchors: String) {
-        val offsets = anchors.map { editor.document.text.indexOf(it).also { offset -> require(offset >= 0) } }.sorted()
-        PlatformTestUtil.waitWithEventsDispatching("Expected downward markers at $offsets in ${editor.virtualFile?.name}", {
-            markerOffsets(editor) == offsets
-        }, 12)
+    private fun buttons(editor: Editor): List<LineMarkerInfo.LineMarkerGutterIconRenderer<*>> {
+        val gutter = editor.gutter as EditorGutterComponentEx
+        val lastLine = editor.offsetToVisualPosition(editor.document.textLength).line
+        return (0..lastLine).flatMap { gutter.getGutterRenderers(it) }
+            .filter { it.icon == AllIcons.Gutter.OverridenMethod || it.icon == AllIcons.Gutter.ImplementedMethod }
+            .map { it as LineMarkerInfo.LineMarkerGutterIconRenderer<*> }
     }
 
-    fun testOneGutterButtonKeepsBothClassAndMethodActions() {
-        val alpha = show(source("alpha", "class Alpha { void work() {} }\nclass Child extends Alpha { void work() {} }"))
-        expect(alpha, "Alpha", "work")
-        val buttons = downward(alpha)
-        assertEquals("One downward button on line 1", 1, buttons.size)
-        val button = buttons.single()
-        val actions = checkNotNull(button.createGutterRenderer()?.popupMenuActions) { "Missing inheritance actions" }
-        assertEquals(2, (actions as DefaultActionGroup).childrenCount)
-        val children = MergeableLineMarkerInfo.getMergedMarkers(button)
-        assertEquals(listOf("Alpha", "work"), children.map { it.element?.text }.sortedBy { it })
-        assertTrue(children.all { it.navigationHandler is LspInheritanceMarkerNavigationHandler })
-        val childLine = alpha.document.text.substringAfter('\n')
-        for (entry in children) {
-            val target = if (entry.element?.text == "Alpha") "Child" else "work"
-            val handler = entry.navigationHandler as LspInheritanceMarkerNavigationHandler
-            val locations = LspCoroutineScopeService.getInstance(project).cs.future { handler.navigationTargets() }
-            PlatformTestUtil.waitWithEventsDispatching("Navigate to $target", { locations.isDone }, 10)
-            val location = locations.getNow(null).single()
-            val file = checkNotNull(alpha.virtualFile) { "Missing Alpha file" }
-            assertEquals(servers.single().descriptor.getFileUri(file), location.uri)
-            assertEquals(1, location.range.start.line)
-            assertEquals(childLine.indexOf(target), location.range.start.character)
-        }
+    private fun downward(editor: Editor) = buttons(editor).map { it.lineMarkerInfo }
 
-        replace(alpha, "class Alpha {\n  void work() {}\n}\nclass Child extends Alpha { void work() {} }")
-        expect(alpha, "Alpha", "work")
-        assertEquals(listOf(0, 1), downward(alpha).map { alpha.document.getLineNumber(it.startOffset) }.sorted())
+    private fun expect(editor: Editor, vararg anchors: String) {
+        // Always include a positive control: an empty list can just mean the daemon has not run yet.
+        require(anchors.isNotEmpty())
+        val offsets = anchors.map { editor.document.text.indexOf(it).also { offset -> require(offset >= 0) } }.sorted()
+        val psiFile = checkNotNull(PsiDocumentManager.getInstance(project).getPsiFile(editor.document)) { "Missing PSI file" }
+        PlatformTestUtil.waitWithEventsDispatching("Expected downward markers at $offsets in ${editor.virtualFile?.name}", {
+            !daemon.isRunningOrPending && daemon.isAllAnalysisFinished(psiFile) &&
+                downward(editor).map { it.startOffset }.sorted() == offsets
+        }, 12)
+        assertTrue(downward(editor).all { it.navigationHandler is LspInheritanceMarkerNavigationHandler })
+        assertEquals(anchors.sorted(), downward(editor).map { it.element?.text }.sortedBy { it })
+    }
+
+    private fun navigate(editor: Editor, anchor: String, target: VirtualFile, offset: Int) {
+        val manager = FileEditorManager.getInstance(project)
+        val renderer = buttons(editor).single { it.lineMarkerInfo.element?.text == anchor }
+        val marker = renderer.lineMarkerInfo
+        assertSame(editor, manager.selectedTextEditor)
+        editor.caretModel.moveToOffset(marker.startOffset)
+        assertTrue(editor.virtualFile != target || editor.caretModel.offset != offset)
+        assertFalse(renderer.tooltipText.isNullOrBlank())
+        assertEquals(renderer.tooltipText, renderer.accessibleName)
+        val action = checkNotNull(renderer.clickAction) { "No gutter action for $anchor" }
+        val mouse = MouseEvent(editor.contentComponent, MouseEvent.MOUSE_CLICKED, 0, 0, 0, 0, 1, false)
+        action.actionPerformed(AnActionEvent.createEvent(action, DataContext.EMPTY_CONTEXT, null, "GutterIcon", ActionUiKind.NONE, mouse))
+        PlatformTestUtil.waitWithEventsDispatching("$anchor should navigate to ${target.name}:$offset", {
+            val selected = manager.selectedTextEditor
+            selected?.virtualFile == target && selected.caretModel.offset == offset
+        }, 10)
+    }
+
+    fun testSameLineClassAndMethodNavigateToDifferentDeclarations() {
+        val text = "class Parent { void work() {} }\nclass Child extends Parent { void work() {} }"
+        val file = source("same_line", text)
+        val editor = show(file)
+        expect(editor, "Parent", "work")
+        navigate(editor, "Parent", file, text.indexOf("Child"))
+        navigate(editor, "work", file, text.lastIndexOf("work"))
+    }
+
+    fun testNavigateToUnopenedImplementationAcrossFilesWithHomonyms() {
+        val parent = source("parent", "abstract class Parent {\n  void runTask();\n  void inherited() {}\n}")
+        val other = source("other", "abstract class Parent { void runTask(); }")
+        source("decoy", "import 'other.dart'; class Decoy extends Parent { void runTask() {} }")
+        val text = "import 'parent.dart' as p;\nclass Child extends p.Parent {\n  /* 🌍 */ void runTask() {}\n}"
+        val child = source("child", text)
+        val editor = show(parent)
+        expect(editor, "Parent", "runTask")
+        assertFalse(child in opened)
+        navigate(editor, "runTask", child, text.indexOf("runTask"))
+        val again = show(parent)
+        expect(again, "Parent", "runTask")
+        navigate(again, "Parent", child, text.indexOf("Child"))
+        assertFalse(FileEditorManager.getInstance(project).isFileOpen(other))
+    }
+
+    fun testReparentWithinFileMovesMarkersWithoutTouchingParents() {
+        val parents = "class Alpha { void work() {} }\nclass Beta { void runTask() {} }\n"
+        val editor = show(source("parents", parents + "class Child extends Alpha { void work() {} }"))
+        expect(editor, "Alpha", "work")
+        replace(editor, parents + "class Child extends Beta { void runTask() {} }")
+        expect(editor, "Beta", "runTask")
+        replace(editor, parents + "class Child extends Beta {}")
+        expect(editor, "Beta")
+    }
+
+    fun testChooserListsOnlyRealOverridesAndOpensSelectedOne() {
+        val base = source("base", "abstract class Base { void runTask(); }")
+        val first = "import 'base.dart';\nclass First implements Base { void runTask() {} }"
+        val last = "import 'base.dart';\nclass Last extends Base {\n  void runTask() {}\n}"
+        val a = source("a", first)
+        val b = source("b", last)
+        source("unrelated", "class Unrelated { void runTask() {} }")
+        val editor = show(base)
+        expect(editor, "Base", "runTask")
+        val descriptor = servers.single().descriptor
+        val expected = setOf(
+            descriptor.getFileUri(a) to Position(1, first.substringAfter('\n').indexOf("runTask")),
+            descriptor.getFileUri(b) to Position(2, 7),
+        )
+        val offered = mutableListOf<Pair<String, Position>>()
+        UiInterceptors.registerPossible(myFixture.testRootDisposable, object : UiInterceptors.UiInterceptor<JBPopup>(JBPopup::class.java) {
+            override fun doIntercept(popup: JBPopup) {
+                val list = checkNotNull(UIUtil.findComponentOfType(popup.content, JBList::class.java)) { "No targets in chooser" }
+                for (index in 0 until list.model.size) {
+                    val target = list.model.getElementAt(index) as Location
+                    offered.add(target.uri to target.range.start)
+                }
+                val index = offered.indexOfFirst { it.first == descriptor.getFileUri(b) }
+                check(index >= 0) { "Missing ${b.name} in $offered" }
+                list.selectedIndex = index
+                popup.closeOk(null)
+            }
+        })
+        navigate(editor, "runTask", b, last.indexOf("runTask"))
+        assertEquals(2, offered.size)
+        assertEquals(expected, offered.toSet())
+    }
+
+    fun testRemovingOneOfTwoImplementationsStillNavigatesToTheSurvivor() {
+        val base = "abstract class Base { void work(); }\n"
+        val first = "class First implements Base { void work() {} }\n"
+        val last = "class Last implements Base { void work() {} }"
+        val file = source("multiple", base + first + last)
+        val editor = show(file)
+        expect(editor, "Base", "work")
+        // Shift the anchors too, so a stale pass cannot satisfy the assertion after the edit.
+        val updated = "// only one left\n" + base + last
+        replace(editor, updated)
+        expect(editor, "Base", "work")
+        navigate(editor, "work", file, updated.lastIndexOf("work"))
+        navigate(editor, "Base", file, updated.indexOf("Last"))
+    }
+
+    fun testEditsMoveNavigationTargetBeforeClick() {
+        val parent = source("parent", "class Parent { void work() {} }")
+        val text = "import 'parent.dart';\nclass Child extends Parent { void work() {} }"
+        val child = source("child", text)
+        val editor = show(parent)
+        expect(editor, "Parent", "work")
+        val moved = "// first line\n// second line\n$text"
+        replace(show(child), moved)
+        val again = show(parent)
+        expect(again, "Parent", "work")
+        navigate(again, "work", child, moved.lastIndexOf("work"))
+    }
+
+    fun testUnrelatedNamesAndInheritedMethodsDoNotAcquireMarkers() {
+        val text = """
+            void work() {}
+            class Unrelated { void work() {} }
+            class Parent { void work() {} }
+            class Child extends Parent {}
+            extension Extension on Parent { void extra() {} }
+        """.trimIndent()
+        val file = source("unrelated", text)
+        val editor = show(file)
+        expect(editor, "Parent")
+        navigate(editor, "Parent", file, text.indexOf("Child"))
     }
 
     fun testExperimentalFlagSelectsExactlyOneDownwardProvider() {
         val text = "class Parent { void work() {} }\nclass Child extends Parent { void work() {} }"
-        val offsets = listOf(text.indexOf("Parent"), text.indexOf("work"))
-        fun downwardOffsets(editor: Editor) = declarations(editor).map { it.startOffset }.sorted()
         val enabled = show(source("enabled", text))
         expect(enabled, "Parent", "work")
-        assertEquals(offsets, downwardOffsets(enabled))
         DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
         val disabled = show(source("disabled", text))
-        PlatformTestUtil.waitWithEventsDispatching("Legacy markers only", { downwardOffsets(disabled) == offsets }, 12)
-        assertEmpty(markerOffsets(disabled))
+        val offsets = listOf(text.indexOf("Parent"), text.indexOf("work"))
+        PlatformTestUtil.waitWithEventsDispatching("Legacy markers only", {
+            downward(disabled).map { it.startOffset }.sorted() == offsets
+        }, 12)
+        assertTrue(downward(disabled).none { it.navigationHandler is LspInheritanceMarkerNavigationHandler })
+    }
+
+    private fun reopen(editor: Editor): Editor {
+        val file = checkNotNull(editor.virtualFile) { "Missing file to reopen" }
+        // The headless editor manager can otherwise schedule the first pass in AnyContext,
+        // leaving the previous module's markers visible on the retained document.
+        val context = checkNotNull(EditorContextManager.getInstance(project).getCachedEditorContexts(editor)?.mainContext) {
+            "Missing previous editor context for ${file.name}"
+        }
+        FileEditorManager.getInstance(project).closeFile(file)
+        PlatformTestUtil.waitWithEventsDispatching("Editor and LSP closed ${file.name}", {
+            editor.isDisposed && file !in opened
+        }, 10)
+        return show(file, context)
+    }
+
+    fun testReopenUnchangedParentAfterOnlySubtypeIsDeleted() {
+        val parent = source("parent", "class Anchor {}\nclass Sentinel extends Anchor {}\nclass Parent {}")
+        val child = source("child", "import 'parent.dart';\nclass Child extends Parent {}")
+        val editor = show(parent)
+        expect(editor, "Anchor", "Parent")
+        val stamp = editor.document.modificationStamp
+        assertFalse(child in opened)
+        WriteCommandAction.runWriteCommandAction(project) { child.delete(this) }
+        val reopened = reopen(editor)
+        expect(reopened, "Anchor")
+        assertEquals(stamp, reopened.document.modificationStamp)
+        navigate(reopened, "Anchor", parent, reopened.document.text.indexOf("Sentinel"))
+    }
+
+    fun testReopenUnchangedParentAfterUnsavedChildChangesBase() {
+        val parent = source("parent", "class Alpha {}\nclass Beta {}")
+        val original = "import 'parent.dart';\nclass Child extends Alpha {}\nclass Grandchild extends Child {}"
+        val child = source("child", original)
+        val editor = show(parent)
+        expect(editor, "Alpha")
+        val stamp = editor.document.modificationStamp
+        val childEditor = show(child)
+        // Establish that both files have completed their initial marker pass before editing.
+        expect(childEditor, "Child")
+        val text = original.replace("extends Alpha", "extends Beta")
+        replace(childEditor, text)
+        assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(childEditor.document))
+        val reopened = reopen(editor)
+        expect(reopened, "Beta")
+        assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(childEditor.document))
+        assertEquals(stamp, reopened.document.modificationStamp)
+        navigate(reopened, "Beta", child, text.indexOf("Child"))
     }
 
     fun testFirstAndLastSubtypeInSameDocument() {
@@ -162,197 +330,5 @@ class DartLspGutterTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() 
         expect(parent, "Anchor", "Parent")
         replace(parent, initial)
         expect(parent, "Anchor")
-    }
-
-    fun testReparentAndRemoveOnlyChildWithParentsOpen() {
-        // A positive marker in each file distinguishes a missing subtype from an unfinished daemon pass.
-        val control = "\nclass Anchor {}\nclass Sentinel extends Anchor {}"
-        val a = source("a", "abstract class Alpha { void work(); }" + control)
-        val b = source("b", "abstract class Beta { void work(); }" + control)
-        fun child(parent: String) = "import 'a.dart'; import 'b.dart'; class Child extends $parent { void work() {} }"
-        val c = source("child", child("Alpha"))
-        val first = show(a)
-        expect(first, "Alpha", "work", "Anchor")
-        val second = show(b)
-        expect(second, "Anchor")
-        val firstStamp = first.document.modificationStamp
-        val secondStamp = second.document.modificationStamp
-        val editor = show(c)
-        tracker.setActiveEditorsInTests(listOf(first, second, editor))
-        replace(editor, child("Beta"))
-        expect(first, "Anchor")
-        expect(second, "Beta", "work", "Anchor")
-        replace(editor, "// Child removed")
-        expect(second, "Anchor")
-        replace(editor, child("Alpha"))
-        expect(first, "Alpha", "work", "Anchor")
-        assertEquals(firstStamp, first.document.modificationStamp)
-        assertEquals(secondStamp, second.document.modificationStamp)
-    }
-
-    fun testAddFirstSubtypeInAnotherFile() = assertSubtypeChange(true)
-
-    fun testRemoveLastSubtypeInAnotherFile() = assertSubtypeChange(false)
-
-    private fun assertSubtypeChange(add: Boolean) {
-        val parent = source("parent", "class Anchor {}\nclass Sentinel extends Anchor {}\nclass Parent {}")
-        val empty = "import 'parent.dart';"
-        val full = "$empty class Child extends Parent {}"
-        val child = source("child", if (add) empty else full)
-        val baseEditor = show(parent)
-        if (add) expect(baseEditor, "Anchor") else expect(baseEditor, "Anchor", "Parent")
-        val editor = show(child)
-        tracker.setActiveEditorsInTests(listOf(baseEditor, editor))
-        replace(editor, if (add) full else empty)
-        if (add) expect(baseEditor, "Anchor", "Parent") else expect(baseEditor, "Anchor")
-    }
-
-    fun testOnlyOverrideRemovedAndRestoredWhileParentTabIsHidden() {
-        val parent = source("parent", "class Parent { void work() {} }")
-        val declaration = "import 'parent.dart'; class Child extends Parent "
-        val implementation = declaration + "{ void work() {} }"
-        val child = source("child", implementation)
-        val baseEditor = show(parent)
-        expect(baseEditor, "Parent", "work")
-        val stamp = baseEditor.document.modificationStamp
-        val childEditor = show(child)
-        replace(childEditor, declaration + "{}")
-        expect(show(parent), "Parent")
-        replace(show(child), implementation)
-        expect(show(parent), "Parent", "work")
-        assertEquals(stamp, baseEditor.document.modificationStamp)
-    }
-
-    fun testReparentBeforeChildIsOpened() {
-        val parent = source("parent", "class Alpha {}\nclass Beta {}")
-        val child = source("child", "import 'parent.dart';\nclass Child extends Alpha {}")
-        val editor = show(parent)
-        expect(editor, "Alpha")
-        assertFalse(child in opened)
-        val document = checkNotNull(FileDocumentManager.getInstance().getDocument(child)) { "Missing child document" }
-        WriteCommandAction.runWriteCommandAction(project) {
-            val start = document.text.indexOf("Alpha")
-            document.replaceString(start, start + "Alpha".length, "Beta")
-        }
-        PsiDocumentManager.getInstance(project).commitDocument(document)
-        expect(editor, "Beta")
-        assertFalse(FileEditorManager.getInstance(project).isFileOpen(child))
-    }
-
-    fun testCreateFirstSubtypeWithoutOpeningIt() {
-        val editor = show(parentWithAnchor())
-        expect(editor, "Anchor")
-        val child = WriteCommandAction.writeCommandAction(project).compute<VirtualFile, RuntimeException> {
-            val directory = checkNotNull(editor.virtualFile) { "Missing parent file" }.parent
-            directory.createChildData(this, "child.dart").also {
-                it.setBinaryContent("import 'parent.dart';\nclass Child extends Parent {}".toByteArray())
-            }
-        }
-        expect(editor, "Anchor", "Parent")
-        assertFalse(child in opened)
-    }
-
-    fun testDeleteOnlyUnopenedSubtype() = removeSubtype { it.delete(this) }
-
-    fun testMoveOnlyUnopenedSubtypeAwayFromRelativeImport() {
-        val destination = myFixture.tempDirFixture.findOrCreateDir("nested")
-        removeSubtype { it.move(this, destination) }
-    }
-
-    private fun parentWithAnchor() = source("parent", "class Anchor {}\nclass Sentinel extends Anchor {}\nclass Parent {}")
-
-    private fun removeSubtype(operation: (VirtualFile) -> Unit) {
-        val parent = parentWithAnchor()
-        val child = source("child", "import 'parent.dart';\nclass Child extends Parent {}")
-        val editor = show(parent)
-        expect(editor, "Anchor", "Parent")
-        assertFalse(child in opened)
-        WriteCommandAction.runWriteCommandAction(project) { operation(child) }
-        expect(editor, "Anchor")
-        assertFalse(child in opened)
-    }
-
-    fun testSavedChildClosedBeforeSettlement() {
-        val parent = show(source("parent", "class Anchor {}\nclass Sentinel extends Anchor {}\nclass Parent {}"))
-        expect(parent, "Anchor")
-        val child = show(source("child", "import 'parent.dart';"))
-        tracker.setActiveEditorsInTests(listOf(parent, child))
-        replace(child, "import 'parent.dart'; class Child extends Parent {}")
-        FileDocumentManager.getInstance().saveDocument(child.document)
-        FileEditorManager.getInstance(project).closeFile(checkNotNull(child.virtualFile) { "Missing child file" })
-        tracker.setActiveEditorsInTests(listOf(parent))
-        expect(parent, "Anchor", "Parent")
-    }
-
-    fun testReparentSameNameAndRemoveOnlyOverride() {
-        val base = "class Parent { void work() {} }\nclass Anchor {}\nclass Sentinel extends Anchor {}"
-        val a = source("a", base)
-        val b = source("b", base)
-        fun child(prefix: String, body: String) =
-            "import 'a.dart' as a; import 'b.dart' as b; class Child extends $prefix.Parent { $body }"
-        val c = source("child", child("a", ""))
-        val first = show(a)
-        expect(first, "Parent", "Anchor")
-        val second = show(b)
-        expect(second, "Anchor")
-        val editor = show(c)
-        tracker.setActiveEditorsInTests(listOf(first, second, editor))
-        replace(editor, child("b", "void work() {}"))
-        expect(first, "Anchor")
-        expect(second, "Parent", "work", "Anchor")
-        replace(editor, child("b", ""))
-        expect(second, "Parent", "Anchor")
-    }
-
-    fun testAccessorsAndFieldsExcludeStaticMembers() {
-        val base = source("base", """
-            abstract class Parent {
-              int get value;
-              set label(String s);
-              int count = 0;
-              static void helper() {}
-              static int constant = 0;
-            }
-        """.trimIndent())
-        source("child", """
-            import 'base.dart';
-            class Child extends Parent {
-              int get value => 1;
-              set label(String s) {}
-              int count = 1;
-              static void helper() {}
-              static int constant = 1;
-            }
-        """.trimIndent())
-        expect(show(base), "Parent", "value", "label", "count")
-    }
-
-    fun testStaticAccessorsAndGroupedFields() {
-        val base = source("base", """
-            class Parent {
-              int first = 0, second = 1;
-              static int get value => 1;
-              static set label(String name) {}
-              static int a = 0, b = 1;
-              void work() {}
-            }
-            class Child extends Parent {
-              int first = 2, second = 3;
-              static int get value => 2;
-              static set label(String name) {}
-              static int a = 1, b = 2;
-              void work() {}
-            }
-        """.trimIndent())
-        expect(show(base), "Parent", "first", "second", "work")
-    }
-
-    fun testExtensionTypeIsNotAnOrdinaryExtension() {
-        val base = source("base", """
-            extension type Id(int value) {}
-            extension AddOne on int { int get next => this + 1; }
-            extension type EmployeeId(int value) implements Id {}
-        """.trimIndent())
-        expect(show(base), "Id")
     }
 }

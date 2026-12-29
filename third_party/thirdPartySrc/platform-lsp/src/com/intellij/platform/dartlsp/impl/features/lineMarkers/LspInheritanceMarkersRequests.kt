@@ -1,8 +1,6 @@
 // Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
-// IJPL-255205 (e7be2e98): remove this backport when the upstream marker implementation is synced.
 package com.intellij.platform.dartlsp.impl.features.lineMarkers
 
-import com.intellij.platform.dartlsp.api.Lsp4jServer
 import com.intellij.platform.dartlsp.impl.LspServerImpl
 import com.intellij.platform.dartlsp.impl.LspDocument
 import com.intellij.platform.dartlsp.impl.features.documentSymbol.containsPosition
@@ -12,44 +10,29 @@ import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.TypeHierarchyPrepareParams
 import org.eclipse.lsp4j.TypeHierarchySubtypesParams
-import java.util.concurrent.CompletableFuture
-
-/** The executor also returns null when it skipped the send. Only a sent JSON null means no targets.
- * Return the original future so cancellation still reaches the server. */
-private suspend fun <T> LspServerImpl.requestTargets(
-  send: (Lsp4jServer) -> CompletableFuture<T>,
-  convert: suspend (T) -> List<Location>?,
-): List<Location>? {
-  var sent = false
-  val response = sendRequest { send(it).also { sent = true } } ?: return if (sent) emptyList() else null
-  return convert(response)
-}
 
 /**
  * Sends `textDocument/implementation` and returns the raw targets, or `null` when the request failed.
  */
 internal suspend fun LspServerImpl.requestImplementationTargets(lspDocument: LspDocument, position: Position): List<Location>? {
   val params = ImplementationParams(lspDocument.id, position)
-  return requestTargets({ it.textDocumentService.implementation(params) }) { response ->
-    response.map(
-      { locations -> locations.map { Location(it.uri, it.range) } },
-      { links -> links.map { Location(it.targetUri, it.targetSelectionRange ?: it.targetRange) } },
-    )
-  }
+  val response = sendRequest { it.textDocumentService.implementation(params) } ?: return null
+  return response.map(
+    { locations -> locations.map { Location(it.uri, it.range) } },
+    { links -> links.map { Location(it.targetUri, it.targetSelectionRange ?: it.targetRange) } },
+  )
 }
 
 /**
  * Sends `textDocument/prepareTypeHierarchy` and `typeHierarchy/subtypes`, and returns the raw targets,
- * or `null` when a request failed (an empty hierarchy is a successful empty result).
+ * or `null` when a request failed or the position has no hierarchy item.
  */
 internal suspend fun LspServerImpl.requestSubtypeTargets(lspDocument: LspDocument, position: Position): List<Location>? {
   val prepareParams = TypeHierarchyPrepareParams(lspDocument.id, position)
-  return requestTargets({ it.textDocumentService.prepareTypeHierarchy(prepareParams) }) { items ->
-    val item = items.firstOrNull() ?: return@requestTargets emptyList()
-    requestTargets({ it.textDocumentService.typeHierarchySubtypes(TypeHierarchySubtypesParams(item)) }) { subtypes ->
-      subtypes.map { Location(it.uri, it.selectionRange ?: it.range) }
-    }
-  }
+  val items = sendRequest { it.textDocumentService.prepareTypeHierarchy(prepareParams) } ?: return null
+  val item = items.firstOrNull() ?: return null
+  val subtypes = sendRequest { it.textDocumentService.typeHierarchySubtypes(TypeHierarchySubtypesParams(item)) } ?: return null
+  return subtypes.map { Location(it.uri, it.selectionRange ?: it.range) }
 }
 
 /**

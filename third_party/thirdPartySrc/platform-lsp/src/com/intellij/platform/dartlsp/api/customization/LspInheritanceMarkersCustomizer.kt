@@ -1,11 +1,7 @@
 // Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
-// IJPL-255205 (e7be2e98): remove this backport when the upstream marker implementation is synced.
 package com.intellij.platform.dartlsp.api.customization
 
-import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.psi.PsiFile
-import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.SymbolKind
 
@@ -37,15 +33,6 @@ open class LspInheritanceMarkersSupport : LspInheritanceMarkersCustomizer() {
   open fun shouldAskServerForMarkers(file: VirtualFile): Boolean = true
 
   /**
-   * For servers without a hierarchy refresh notification, identify declaration changes that can
-   * affect other files. Return null to keep upstream document-only freshness (IJPL-255205).
-   */
-  open fun declarationTokens(file: PsiFile): List<String>? = null
-
-  /** Opt in to cross-file refresh for source changes without a previous document snapshot (IJPL-255205). */
-  open fun affectsInheritance(project: Project, file: VirtualFile): Boolean = false
-
-  /**
    * A method-like symbol gets an "implemented/overridden by" marker from the `textDocument/implementation` request.
    */
   open fun isMethodLikeSymbol(kind: SymbolKind): Boolean =
@@ -56,14 +43,6 @@ open class LspInheritanceMarkersSupport : LspInheritanceMarkersCustomizer() {
    */
   open fun isClassLikeSymbol(kind: SymbolKind): Boolean =
     kind == SymbolKind.Class || kind == SymbolKind.Interface || kind == SymbolKind.Struct
-
-  // SymbolKind alone cannot distinguish static members or different namespace declarations.
-  // Called in a cancellable read action. Remove once upstream exposes equivalent context.
-  open fun isMethodLikeSymbol(project: Project, file: VirtualFile, symbol: DocumentSymbol): Boolean =
-    isMethodLikeSymbol(symbol.kind)
-
-  open fun isClassLikeSymbol(project: Project, file: VirtualFile, symbol: DocumentSymbol): Boolean =
-    isClassLikeSymbol(symbol.kind)
 }
 
 object LspInheritanceMarkersDisabled : LspInheritanceMarkersCustomizer()

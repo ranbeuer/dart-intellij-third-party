@@ -16,12 +16,10 @@ import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileEditor.TextEditor
-import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.util.NlsSafe
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.dartlsp.api.LspBundle
 import com.intellij.platform.dartlsp.api.LspServerNotificationsHandler
-import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
 import com.intellij.platform.dartlsp.impl.features.LspFeaturesRefreshing
 import com.intellij.platform.dartlsp.impl.util.LspWorkspaceEditApplier
 import com.intellij.platform.dartlsp.util.getOffsetInDocument
@@ -123,7 +121,6 @@ internal class LspServerNotificationsHandlerImpl(private val lspServer: LspServe
 
   override fun unregisterCapability(params: UnregistrationParams): CompletableFuture<Void> {
     params.unregisterations.forEach { lspServer.dynamicCapabilities.unregisterCapability(it) }
-    refreshInheritanceMarkers(params.unregisterations.map { it.method }, withdrawn = true)
     return completedFuture(null)
   }
 
@@ -147,7 +144,11 @@ internal class LspServerNotificationsHandlerImpl(private val lspServer: LspServe
       it == LspDynamicCapabilities.codeLens.first
     }
 
-    refreshInheritanceMarkers(registeredCapabilities, withdrawn = false)
+    val needsInheritanceMarkersRefresh = registeredCapabilities.any {
+      it == LspDynamicCapabilities.documentSymbol.first ||
+      it == LspDynamicCapabilities.prepareTypeHierarchy.first ||
+      it == LspDynamicCapabilities.implementation.first
+    }
 
     if (needsInlayHintRefresh) {
       // Also calls `DaemonCodeAnalyzer.restart` internally
@@ -156,6 +157,13 @@ internal class LspServerNotificationsHandlerImpl(private val lspServer: LspServe
 
     if (needsCodeLensesRefresh) {
       LspServerManagerImpl.refreshCodeLenses(lspServer.project)
+    }
+
+    if (needsInheritanceMarkersRefresh) {
+      lspServer.forEachOpenedFile {
+        lspServer.highlightingCacheRegistry.inheritanceMarkersCache.forceFullRepull(it)
+        LspFeaturesRefreshing.restartDaemonForFile(lspServer.project, it)
+      }
     }
 
     if (needsFoldingUpdate) {
@@ -170,26 +178,6 @@ internal class LspServerNotificationsHandlerImpl(private val lspServer: LspServe
     // Only restart daemon explicitly if neither inlay hints nor folding update was triggered (both already restart it)
     if (needsDaemonRestart && !needsInlayHintRefresh && !needsFoldingUpdate) {
       DaemonCodeAnalyzer.getInstance(lspServer.project).restart("LspServerManagerImpl.registerCapabilities")
-    }
-  }
-
-  private fun refreshInheritanceMarkers(methods: List<String>, withdrawn: Boolean) {
-    val needsRefresh = methods.any {
-      it == LspDynamicCapabilities.documentSymbol.first ||
-      it == LspDynamicCapabilities.prepareTypeHierarchy.first ||
-      it == LspDynamicCapabilities.implementation.first
-    }
-    val project = lspServer.project
-    if (!needsRefresh || project.isDisposed ||
-        lspServer.descriptor.lspCustomization.inheritanceMarkersCustomizer !is LspInheritanceMarkersSupport) return
-    runInEdt {
-      if (project.isDisposed) return@runInEdt
-      lspServer.forEachOpenedFile {
-        ProgressManager.checkCanceled()
-        // A remaining capability may keep the provider active, but withdrawn results must disappear immediately.
-        lspServer.highlightingCacheRegistry.inheritanceMarkersCache.forceFullRepull(it, discardResults = withdrawn)
-        LspFeaturesRefreshing.restartDaemonForFile(project, it)
-      }
     }
   }
 

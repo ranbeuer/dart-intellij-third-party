@@ -216,6 +216,11 @@ class LspServerImpl internal constructor(
     highlightingCacheRegistry.publishDiagnosticsCache.diagnosticsReceived(params)
   }
 
+  internal fun fileClosed(file: VirtualFile) {
+    highlightingCacheRegistry.fileClosed(file)
+    eventBroadcaster.fileClosed(this, file)
+  }
+
   internal fun fileEdited(file: VirtualFile, e: DocumentEvent) {
     highlightingCacheRegistry.fileEdited(file, e)
     eventBroadcaster.fileEdited(this, file)
@@ -335,15 +340,15 @@ class LspServerImpl internal constructor(
       logInfo("Stopping LSP server ${if (explicitStop) "normally" else "unexpectedly"}")
       state = if (explicitStop) ShutdownNormally else ShutdownUnexpectedly
 
-      if (!project.isDisposed && descriptor.lspCustomization.inheritanceMarkersCustomizer is LspInheritanceMarkersSupport) {
-        forEachOpenedFile { LspFeaturesRefreshing.restartDaemonForFile(project, it) }
-      }
-
       // Dart patch (IJPL-265559): skip UI refreshes when stopping for a disposed project;
       // matches upstream LspClientImpl.ensureServerStopped and can be dropped on the next sync.
       if (!project.isDisposed) {
+        val inheritanceMarkersEnabled = descriptor.lspCustomization.inheritanceMarkersCustomizer is LspInheritanceMarkersSupport
         forEachOpenedFile { file ->
           LspHighlightingApplier.getInstance(project).scheduleHighlightingRefresh(file)
+          if (inheritanceMarkersEnabled) {
+            LspFeaturesRefreshing.restartDaemonForFile(project, file)
+          }
         }
       }
       documentSyncManager.clearOpenedFiles()

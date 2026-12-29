@@ -78,8 +78,8 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
       server.logError("close() cannot be called for files that haven't been opened. Ignoring: $file")
       return
     }
+    server.fileClosed(file)
 
-    server.highlightingCacheRegistry.inheritanceMarkersCache.fileClosed(file)
     val document = FileDocumentManager.getInstance().getDocument(file)
     if (document == null) {
       // Document already gone — can only send a plain textDocument/didClose.
@@ -180,13 +180,7 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
    */
   @RequiresEdt
   fun onDocumentChanged(event: DocumentEvent, file: VirtualFile) {
-    // A refactoring can edit an unopened file before the asynchronous didOpen (IJPL-255205).
-    if (!isFileOpened(file)) {
-      val markers = server.highlightingCacheRegistry.inheritanceMarkersCache
-      if (markers.affectsInheritance(file)) markers.refreshOpenEditors()
-      return
-    }
-    if (server.textDocumentSyncKind == TextDocumentSyncKind.Full) {
+    if (server.textDocumentSyncKind == TextDocumentSyncKind.Full && isFileOpened(file)) {
       server.documentMapping.getAdapterForFile(file).sendDidChangeFull(server, file, event.document)
     }
   }

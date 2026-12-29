@@ -9,6 +9,10 @@ import java.util.EventListener
 interface LspServerManagerListener : EventListener {
   fun serverStateChanged(lspServer: LspServer) {}
   fun fileOpened(lspServer: LspServer, file: VirtualFile) {}
+
+  /** The client has sent `textDocument/didClose` for [file]. */
+  fun fileClosed(lspServer: LspServer, file: VirtualFile) {}
+
   fun fileEdited(lspServer: LspServer, file: VirtualFile) {}
   fun diagnosticsReceived(lspServer: LspServer, file: VirtualFile) {}
   fun documentLinksReceived(lspServer: LspServer, file: VirtualFile) {}

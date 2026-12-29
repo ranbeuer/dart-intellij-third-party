@@ -9,6 +9,7 @@ import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.dartlsp.api.LspServer
+import com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspPullResult
 import com.intellij.platform.dartlsp.util.getLsp4jRange
 import com.intellij.psi.impl.PsiDocumentManagerBase
 import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
@@ -136,6 +137,15 @@ class LspDocumentMapping(private val lspServer: LspServerImpl) {
 internal fun <T> List<List<T>?>.aggregatePerDocumentResults(): List<T>? {
   if (all { it == null }) return null
   return filterNotNull().flatten()
+}
+
+/**
+ * Like [aggregatePerDocumentResults], but wraps the outcome into an [LspPullResult]
+ * for [com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspPullHighlightingCache.sendRequest].
+ */
+internal fun <T> List<List<Pair<Range, T>>?>.aggregateToPullResult(): LspPullResult<T> {
+  val aggregated = aggregatePerDocumentResults() ?: return LspPullResult.Failed
+  return LspPullResult.Full(aggregated)
 }
 
 /**

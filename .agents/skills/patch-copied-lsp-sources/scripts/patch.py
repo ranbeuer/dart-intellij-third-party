@@ -1796,8 +1796,7 @@ private class LspRenameTargetFile(
                 f.write(factory_content)
 
     # 24. Inheritance gutters, IJPL-255205, JetBrains/intellij-community e7be2e98.
-    # Drop after syncing upstream. Retire declaration, unopened edit, VFS and visibility hooks on server
-    # refresh support; retire grouping and incomplete-pull handling when provided upstream (see SKILL.md).
+    # Remove on sync with the upstream pull cache and marker provider (see SKILL.md).
     apply_marker_backport(Path(walk_dir))
 
     print("Patch applied successfully!")
@@ -2223,6 +2222,16 @@ def apply_disposal_guard_patches(base_dir):
         for old, new in replacements:
             if new in content:
                 continue
+            # Step 24 inserts upstream's marker refresh inside this guard. Accept only
+            # the complete guarded variant on replay, never a partial disposal guard.
+            if label == 'LspServerImpl.kt':
+                guarded = new.replace('        forEachOpenedFile { file ->', '''        val inheritanceMarkersEnabled = descriptor.lspCustomization.inheritanceMarkersCustomizer is LspInheritanceMarkersSupport
+        forEachOpenedFile { file ->''').replace('          LspHighlightingApplier.getInstance(project).scheduleHighlightingRefresh(file)', '''          LspHighlightingApplier.getInstance(project).scheduleHighlightingRefresh(file)
+          if (inheritanceMarkersEnabled) {
+            LspFeaturesRefreshing.restartDaemonForFile(project, file)
+          }''')
+                if guarded in content:
+                    continue
             if old not in content:
                 raise RuntimeError(f"patch.py step 21 ({label}): patch anchor not found: {old.splitlines()[0]}")
             content = content.replace(old, new, 1)

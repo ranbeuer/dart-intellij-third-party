@@ -5,6 +5,7 @@ import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.dartlsp.impl.LspServerImpl
+import com.intellij.platform.dartlsp.impl.cache.LspCache
 import com.intellij.platform.dartlsp.impl.features.codeLens.LspCodeLensCache
 import com.intellij.platform.dartlsp.impl.features.folding.LspFoldingRangeCache
 import com.intellij.platform.dartlsp.impl.features.highlighting.DiagnosticAndQuickFixes
@@ -21,7 +22,7 @@ import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
 import org.eclipse.lsp4j.Diagnostic
 
 internal class LspHighlightingCacheRegistry(private val lspServer: LspServerImpl) {
-  private val allCaches = mutableListOf<LspHighlightingCache<*>>()
+  private val allCaches = mutableListOf<LspCache>()
 
   internal val publishDiagnosticsCache = register(LspPublishDiagnosticsCache(lspServer))
   internal val pullDiagnosticsCache = register(LspPullDiagnosticsCache(lspServer))
@@ -34,7 +35,7 @@ internal class LspHighlightingCacheRegistry(private val lspServer: LspServerImpl
   internal val codeLensCache = register(LspCodeLensCache(lspServer))
   internal val inheritanceMarkersCache = register(LspInheritanceMarkersCache(lspServer))
 
-  private fun <T : LspHighlightingCache<*>> register(cache: T): T {
+  private fun <T : LspCache> register(cache: T): T {
     allCaches.add(cache)
     return cache
   }
@@ -45,6 +46,22 @@ internal class LspHighlightingCacheRegistry(private val lspServer: LspServerImpl
 
   internal fun clearCache() {
     allCaches.forEach { it.clearCache() }
+  }
+
+  /**
+   * Forgets every result the IDE pulled for [file] once the client has closed it, so a reopened file is pulled again.
+   * Pushed diagnostics are left alone: the server owns those and clears them itself.
+   */
+  internal fun fileClosed(file: VirtualFile) {
+    allCaches.forEach { if (it.supportsPull) it.fileClosed(file) }
+  }
+
+  /**
+   * Marks every result the IDE pulled for [file] stale, so the next read re-requests it while the current results
+   * stay on screen. Pushed diagnostics are left alone: the server resends those itself.
+   */
+  internal fun invalidatePulledResults(file: VirtualFile) {
+    allCaches.forEach { if (it.supportsPull) it.forceFullRepull(file) }
   }
 
   /**
