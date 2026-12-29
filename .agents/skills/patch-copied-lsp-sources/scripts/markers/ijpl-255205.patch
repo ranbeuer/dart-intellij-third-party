@@ -154,7 +154,7 @@ index f42b1d709..a0b6a0501 100644
 
    override fun publishDiagnostics(params: PublishDiagnosticsParams) {
 diff --git a/src/com/intellij/platform/dartlsp/impl/documentSync/LspDocumentSyncManager.kt b/src/com/intellij/platform/dartlsp/impl/documentSync/LspDocumentSyncManager.kt
-index 1d5ed2e1e..87a94b47c 100644
+index 1d5ed2e1e..3c9494cae 100644
 --- a/src/com/intellij/platform/dartlsp/impl/documentSync/LspDocumentSyncManager.kt
 +++ b/src/com/intellij/platform/dartlsp/impl/documentSync/LspDocumentSyncManager.kt
 @@ -64,6 +64,7 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
@@ -173,6 +173,21 @@ index 1d5ed2e1e..87a94b47c 100644
      val document = FileDocumentManager.getInstance().getDocument(file)
      if (document == null) {
        // Document already gone — can only send a plain textDocument/didClose.
+@@ -178,7 +180,13 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
+    */
+   @RequiresEdt
+   fun onDocumentChanged(event: DocumentEvent, file: VirtualFile) {
+-    if (server.textDocumentSyncKind == TextDocumentSyncKind.Full && isFileOpened(file)) {
++    // A refactoring can edit an unopened file before the asynchronous didOpen (IJPL-255205).
++    if (!isFileOpened(file)) {
++      val markers = server.highlightingCacheRegistry.inheritanceMarkersCache
++      if (markers.affectsInheritance(file)) markers.refreshOpenEditors()
++      return
++    }
++    if (server.textDocumentSyncKind == TextDocumentSyncKind.Full) {
+       server.documentMapping.getAdapterForFile(file).sendDidChangeFull(server, file, event.document)
+     }
+   }
 diff --git a/src/com/intellij/platform/dartlsp/impl/features/documentSymbol/converters.kt b/src/com/intellij/platform/dartlsp/impl/features/documentSymbol/converters.kt
 index 992fd0d1a..a05250947 100644
 --- a/src/com/intellij/platform/dartlsp/impl/features/documentSymbol/converters.kt
@@ -558,7 +573,7 @@ diff --git a/src/com/intellij/platform/dartlsp/api/customization/LspInheritanceM
 new file mode 100644
 --- /dev/null
 +++ b/src/com/intellij/platform/dartlsp/api/customization/LspInheritanceMarkersCustomizer.kt
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,93 @@
 +// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
 +// IJPL-255205 (e7be2e98): remove this backport when the upstream marker implementation is synced.
 +package com.intellij.platform.dartlsp.api.customization
@@ -602,6 +617,9 @@ new file mode 100644
 +   * affect other files. Return null to keep upstream document-only freshness (IJPL-255205).
 +   */
 +  open fun declarationTokens(file: PsiFile): List<String>? = null
++
++  /** Opt in to cross-file refresh for source changes without a previous document snapshot (IJPL-255205). */
++  open fun affectsInheritance(project: Project, file: VirtualFile): Boolean = false
 +
 +  /**
 +   * A method-like symbol gets an "implemented/overridden by" marker from the `textDocument/implementation` request.
@@ -865,7 +883,7 @@ diff --git a/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInhe
 new file mode 100644
 --- /dev/null
 +++ b/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceMarkersCache.kt
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,340 @@
 +// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
 +// IJPL-255205 (e7be2e98): remove this backport when the upstream marker implementation is synced.
 +package com.intellij.platform.dartlsp.impl.features.lineMarkers
@@ -876,7 +894,6 @@ new file mode 100644
 +import com.intellij.openapi.application.constrainedReadAction
 +import com.intellij.openapi.application.readAction
 +import com.intellij.openapi.application.runInEdt
-+import com.intellij.openapi.diagnostic.ControlFlowException
 +import com.intellij.openapi.diagnostic.thisLogger
 +import com.intellij.openapi.editor.Document
 +import com.intellij.openapi.fileEditor.FileEditorManager
@@ -901,7 +918,6 @@ new file mode 100644
 +import com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspHighlightingCache
 +import com.intellij.psi.PsiDocumentManager
 +import com.intellij.util.ui.launchOnShow
-+import kotlinx.coroutines.CancellationException
 +import kotlinx.coroutines.Deferred
 +import kotlinx.coroutines.async
 +import kotlinx.coroutines.awaitAll
@@ -1035,7 +1051,9 @@ new file mode 100644
 +      // Cancellation releases permits before it reaches every sibling. Check the batch, not just the child.
 +      suspend fun compute(computation: suspend () -> Pair<Range, LspInheritanceMarker>?) = semaphore.withPermit {
 +        this@coroutineScope.ensureActive()
-+        computeSafely(computation)
++        // Let the pull handle failures like documentSymbol errors. Publishing a partial batch
++        // would mark missing symbols as up to date and suppress the next read's retry.
++        computation()
 +      }
 +
 +      for ((symbol, parent) in scope.interfaceMembers) {
@@ -1063,22 +1081,6 @@ new file mode 100644
 +      work.awaitAll().flatten()
 +    }
 +  }
-+
-+  /**
-+   * Isolates one marker computation, so one failure does not cancel the sibling computations.
-+   */
-+  private suspend fun <T> computeSafely(compute: suspend () -> T?): T? =
-+    try {
-+      compute()
-+    }
-+    catch (e: CancellationException) {
-+      throw e
-+    }
-+    catch (e: Exception) {
-+      if (e is ControlFlowException) throw e
-+      thisLogger().warn("LSP inheritance marker computation failed", e)
-+      null
-+    }
 +
 +  private suspend fun computeMethodDownMarker(
 +    lspDocument: LspDocument,
@@ -1128,8 +1130,16 @@ new file mode 100644
 +    return support.declarationTokens(psiFile)
 +  }
 +
-+  // Only accepted edits invalidate peers. Never propagate a refresh response back to its source.
-+  override fun declarationsChanged(file: VirtualFile) {
++  internal fun affectsInheritance(file: VirtualFile): Boolean {
++    if (project.isDisposed || !file.isValid || file.isDirectory) return false
++    val support = lspServer.descriptor.lspCustomization.inheritanceMarkersCustomizer as? LspInheritanceMarkersSupport
++    return support?.affectsInheritance(project, file) == true
++  }
++
++  // Accepted edits exclude their source. VFS batches don't have a single source editor.
++  override fun declarationsChanged(file: VirtualFile) = refreshOpenEditors(file)
++
++  internal fun refreshOpenEditors(exclude: VirtualFile? = null) {
 +    runInEdt {
 +      if (project.isDisposed) return@runInEdt
 +      val manager = FileEditorManager.getInstance(project)
@@ -1140,7 +1150,8 @@ new file mode 100644
 +        EditorTracker.getInstance(project).activeEditors.mapNotNullTo(visible) { it.virtualFile }
 +      }
 +      for ((peer, editors) in manager.allEditors.filterIsInstance<TextEditor>().groupBy { it.file }) {
-+        if (peer == null || peer == file || !isSupportedForFile(peer)) continue
++        ProgressManager.checkCanceled()
++        if (peer == null || peer == exclude || !isSupportedForFile(peer)) continue
 +        if (peer in visible) {
 +          editors.forEach { it.getUserData(pendingRefresh)?.let(Disposer::dispose) }
 +          forceFullRepull(peer)
@@ -1287,3 +1298,57 @@ new file mode 100644
 +    .map { documentMapping.findDocumentByUrl(it.uri)?.mapLocation(it) ?: it }
 +    .filterNot { it.uri == sourceDocument.fileUri && containsPosition(it.range, hostAnchorStart) }
 +    .distinct()
+diff --git a/src/com/intellij/platform/dartlsp/impl/platformListeners/LspFileListener.kt b/src/com/intellij/platform/dartlsp/impl/platformListeners/LspFileListener.kt
+index b250dc4e7..2b5c788b5 100644
+--- a/src/com/intellij/platform/dartlsp/impl/platformListeners/LspFileListener.kt
++++ b/src/com/intellij/platform/dartlsp/impl/platformListeners/LspFileListener.kt
+@@ -1,6 +1,7 @@
+ package com.intellij.platform.dartlsp.impl.platformListeners
+
+ import com.intellij.openapi.application.ApplicationManager
++import com.intellij.openapi.progress.ProgressManager
+ import com.intellij.openapi.vfs.AsyncFileListener
+ import com.intellij.openapi.vfs.LocalFileSystem
+ import com.intellij.openapi.vfs.VfsUtilCore
+@@ -60,9 +61,30 @@ internal class LspFileListener : AsyncFileListener {
+   ) : AsyncFileListener.ChangeApplier {
+     private val serversToUpdateOpenedFiles: MutableSet<LspServerImpl> = HashSet()
+     private val serverToFileChangeInfos = MultiMap.create<LspServerImpl, FileChangeInfo>()
++    private val serversLosingSources = mutableSetOf<LspServerImpl>()
++
++    // IJPL-255205: use both sides of moves and renames. Deleted files lose project membership
++    // after the change. Ordinary saves already go through the document edit path.
++    private fun affectsInheritance(server: LspServerImpl, before: Boolean): Boolean {
++      val markers = server.highlightingCacheRegistry.inheritanceMarkersCache
++      return renamedFilesAndDirs.any {
++        ProgressManager.checkCanceled()
++        markers.affectsInheritance(it)
++      } || deleteCreateCopyChangeEvents.any { event ->
++        ProgressManager.checkCanceled()
++        val source = when (event) {
++          is VFileDeleteEvent -> if (before) event.file else null
++          is VFileCreateEvent -> if (before) null else event.file
++          is VFileCopyEvent -> if (before) null else event.findCreatedFile()
++          else -> null
++        }
++        source != null && markers.affectsInheritance(source)
++      }
++    }
+
+     override fun beforeVfsChange() {
+       LspServerManagerImpl.forEachRunningServerInEachProject { server ->
++        if (affectsInheritance(server, before = true)) serversLosingSources.add(server)
+         val handleFileEvents = server.dynamicCapabilities.hasCapability(LspDynamicCapabilities.didChangeWatchedFiles)
+
+         if (handleFileEvents) {
+@@ -95,6 +117,10 @@ internal class LspFileListener : AsyncFileListener {
+
+     override fun afterVfsChange() {
+       LspServerManagerImpl.forEachRunningServerInEachProject { server ->
++        // Marker freshness is independent of registration for workspace/didChangeWatchedFiles.
++        if (server in serversLosingSources || affectsInheritance(server, before = false)) {
++          server.highlightingCacheRegistry.inheritanceMarkersCache.refreshOpenEditors()
++        }
+         if (!server.dynamicCapabilities.hasCapability(LspDynamicCapabilities.didChangeWatchedFiles)) {
+           return@forEachRunningServerInEachProject
+         }

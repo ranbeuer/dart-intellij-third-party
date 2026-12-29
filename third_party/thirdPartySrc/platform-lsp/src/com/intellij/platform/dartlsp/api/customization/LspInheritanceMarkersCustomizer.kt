@@ -42,6 +42,9 @@ open class LspInheritanceMarkersSupport : LspInheritanceMarkersCustomizer() {
    */
   open fun declarationTokens(file: PsiFile): List<String>? = null
 
+  /** Opt in to cross-file refresh for source changes without a previous document snapshot (IJPL-255205). */
+  open fun affectsInheritance(project: Project, file: VirtualFile): Boolean = false
+
   /**
    * A method-like symbol gets an "implemented/overridden by" marker from the `textDocument/implementation` request.
    */

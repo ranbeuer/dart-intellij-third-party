@@ -223,6 +223,55 @@ class DartLspGutterTest : CodeInsightFixtureTestCase<ModuleFixtureBuilder<*>>() 
         assertEquals(stamp, baseEditor.document.modificationStamp)
     }
 
+    fun testReparentBeforeChildIsOpened() {
+        val parent = source("parent", "class Alpha {}\nclass Beta {}")
+        val child = source("child", "import 'parent.dart';\nclass Child extends Alpha {}")
+        val editor = show(parent)
+        expect(editor, "Alpha")
+        assertFalse(child in opened)
+        val document = checkNotNull(FileDocumentManager.getInstance().getDocument(child)) { "Missing child document" }
+        WriteCommandAction.runWriteCommandAction(project) {
+            val start = document.text.indexOf("Alpha")
+            document.replaceString(start, start + "Alpha".length, "Beta")
+        }
+        PsiDocumentManager.getInstance(project).commitDocument(document)
+        expect(editor, "Beta")
+        assertFalse(FileEditorManager.getInstance(project).isFileOpen(child))
+    }
+
+    fun testCreateFirstSubtypeWithoutOpeningIt() {
+        val editor = show(parentWithAnchor())
+        expect(editor, "Anchor")
+        val child = WriteCommandAction.writeCommandAction(project).compute<VirtualFile, RuntimeException> {
+            val directory = checkNotNull(editor.virtualFile) { "Missing parent file" }.parent
+            directory.createChildData(this, "child.dart").also {
+                it.setBinaryContent("import 'parent.dart';\nclass Child extends Parent {}".toByteArray())
+            }
+        }
+        expect(editor, "Anchor", "Parent")
+        assertFalse(child in opened)
+    }
+
+    fun testDeleteOnlyUnopenedSubtype() = removeSubtype { it.delete(this) }
+
+    fun testMoveOnlyUnopenedSubtypeAwayFromRelativeImport() {
+        val destination = myFixture.tempDirFixture.findOrCreateDir("nested")
+        removeSubtype { it.move(this, destination) }
+    }
+
+    private fun parentWithAnchor() = source("parent", "class Anchor {}\nclass Sentinel extends Anchor {}\nclass Parent {}")
+
+    private fun removeSubtype(operation: (VirtualFile) -> Unit) {
+        val parent = parentWithAnchor()
+        val child = source("child", "import 'parent.dart';\nclass Child extends Parent {}")
+        val editor = show(parent)
+        expect(editor, "Anchor", "Parent")
+        assertFalse(child in opened)
+        WriteCommandAction.runWriteCommandAction(project) { operation(child) }
+        expect(editor, "Anchor")
+        assertFalse(child in opened)
+    }
+
     fun testSavedChildClosedBeforeSettlement() {
         val parent = show(source("parent", "class Anchor {}\nclass Sentinel extends Anchor {}\nclass Parent {}"))
         expect(parent, "Anchor")

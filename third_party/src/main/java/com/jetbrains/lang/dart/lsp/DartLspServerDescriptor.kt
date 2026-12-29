@@ -24,6 +24,7 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.BaseProjectDirectories.Companion.getBaseDirectories
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ModuleRootManager
+import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.NlsSafe
@@ -742,6 +743,11 @@ open class DartLsp4jClient @JvmOverloads constructor(
 private object DartInheritanceMarkersSupport : LspInheritanceMarkersSupport() {
     override fun shouldAskServerForMarkers(file: VirtualFile): Boolean =
         file.isInLocalFileSystem && file.fileType == DartFileType.INSTANCE
+
+    // File events reach all running servers, including those in other projects.
+    override fun affectsInheritance(project: Project, file: VirtualFile): Boolean =
+        file.extension.equals("dart", ignoreCase = true) && shouldAskServerForMarkers(file) &&
+            ProjectFileIndex.getInstance(project).isInContent(file)
 
     // Dart documentSymbol omits extends/implements and import prefixes. Compare declaration
     // tokens, not offsets or a text hash; never resolve inheritance on the client.

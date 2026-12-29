@@ -1,6 +1,7 @@
 package com.intellij.platform.dartlsp.impl.platformListeners
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.vfs.AsyncFileListener
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtilCore
@@ -60,9 +61,30 @@ internal class LspFileListener : AsyncFileListener {
   ) : AsyncFileListener.ChangeApplier {
     private val serversToUpdateOpenedFiles: MutableSet<LspServerImpl> = HashSet()
     private val serverToFileChangeInfos = MultiMap.create<LspServerImpl, FileChangeInfo>()
+    private val serversLosingSources = mutableSetOf<LspServerImpl>()
+
+    // IJPL-255205: use both sides of moves and renames. Deleted files lose project membership
+    // after the change. Ordinary saves already go through the document edit path.
+    private fun affectsInheritance(server: LspServerImpl, before: Boolean): Boolean {
+      val markers = server.highlightingCacheRegistry.inheritanceMarkersCache
+      return renamedFilesAndDirs.any {
+        ProgressManager.checkCanceled()
+        markers.affectsInheritance(it)
+      } || deleteCreateCopyChangeEvents.any { event ->
+        ProgressManager.checkCanceled()
+        val source = when (event) {
+          is VFileDeleteEvent -> if (before) event.file else null
+          is VFileCreateEvent -> if (before) null else event.file
+          is VFileCopyEvent -> if (before) null else event.findCreatedFile()
+          else -> null
+        }
+        source != null && markers.affectsInheritance(source)
+      }
+    }
 
     override fun beforeVfsChange() {
       LspServerManagerImpl.forEachRunningServerInEachProject { server ->
+        if (affectsInheritance(server, before = true)) serversLosingSources.add(server)
         val handleFileEvents = server.dynamicCapabilities.hasCapability(LspDynamicCapabilities.didChangeWatchedFiles)
 
         if (handleFileEvents) {
@@ -95,6 +117,10 @@ internal class LspFileListener : AsyncFileListener {
 
     override fun afterVfsChange() {
       LspServerManagerImpl.forEachRunningServerInEachProject { server ->
+        // Marker freshness is independent of registration for workspace/didChangeWatchedFiles.
+        if (server in serversLosingSources || affectsInheritance(server, before = false)) {
+          server.highlightingCacheRegistry.inheritanceMarkersCache.refreshOpenEditors()
+        }
         if (!server.dynamicCapabilities.hasCapability(LspDynamicCapabilities.didChangeWatchedFiles)) {
           return@forEachRunningServerInEachProject
         }

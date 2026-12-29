@@ -239,6 +239,41 @@ class LspInheritanceMarkersTest : BasePlatformTestCase() {
         assertEquals(cached, click(true, IllegalStateException("RPC failed")).getOrThrow())
     }
 
+    private fun markers(): List<LspInheritanceMarker> {
+        val result = LspCoroutineScopeService.getInstance(project).cs.future {
+            readAction { server.highlightingCacheRegistry.inheritanceMarkersCache.getHighlightings(file).map { it.highlightingInfo } }
+        }
+        waitFor { result.isDone }
+        return result.getNow(emptyList())
+    }
+
+    fun testTransientImplementationFailureRecoversWithoutAnEdit() {
+        open(1)
+        waitFor { implementations.size == 1 }
+        val stamp = myFixture.editor.document.modificationStamp
+        implementations.single().completeExceptionally(IllegalStateException("Transient implementation failure"))
+        waitFor {
+            markers()
+            implementations.size == 2
+        }
+        implementations.last().complete(Either.forLeft<List<Location>, Any>(cached))
+        waitFor { markers().singleOrNull()?.targets == cached }
+        assertEquals(stamp, myFixture.editor.document.modificationStamp)
+        assertEquals(2, implementations.size)
+    }
+
+    fun testSuccessfulEmptyImplementationIsCached() {
+        open(1)
+        waitFor { implementations.size == 1 }
+        val cache = server.highlightingCacheRegistry.inheritanceMarkersCache
+        val request = checkNotNull(cache.schedulePull(file)) { "Expected a pending implementation request" }
+        implementations.single().complete(Either.forLeft<List<Location>, Any>(emptyList()))
+        waitFor { request.isCompleted }
+        assertEmpty(markers())
+        assertNull(cache.schedulePull(file))
+        assertEquals(1, implementations.size)
+    }
+
     fun testUnregisterDropsMethodWhenHierarchyRemainsAndDisablesWithoutSymbols() {
         open(1, dynamic = true)
         val cache = server.highlightingCacheRegistry.inheritanceMarkersCache
@@ -246,13 +281,6 @@ class LspInheritanceMarkersTest : BasePlatformTestCase() {
         implementations.single().complete(Either.forLeft<List<Location>, Any>(cached))
         val request = cache.schedulePull(file)
         waitFor { request == null || request.isCompleted }
-        fun markers(): List<LspInheritanceMarker> {
-            val result = LspCoroutineScopeService.getInstance(project).cs.future {
-                readAction { cache.getHighlightings(file).map { it.highlightingInfo } }
-            }
-            waitFor { result.isDone }
-            return result.getNow(emptyList())
-        }
         assertEquals(cached, markers().single().targets)
         fun unregister(id: String, method: String) {
             server.serverNotificationsHandler.unregisterCapability(UnregistrationParams(listOf(Unregistration(id, method))))

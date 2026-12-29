@@ -8,7 +8,6 @@ import com.intellij.openapi.application.ReadConstraint
 import com.intellij.openapi.application.constrainedReadAction
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.application.runInEdt
-import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileEditorManager
@@ -33,7 +32,6 @@ import com.intellij.platform.dartlsp.impl.features.documentSymbol.toDocumentSymb
 import com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspHighlightingCache
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.util.ui.launchOnShow
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -167,7 +165,9 @@ internal class LspInheritanceMarkersCache(
       // Cancellation releases permits before it reaches every sibling. Check the batch, not just the child.
       suspend fun compute(computation: suspend () -> Pair<Range, LspInheritanceMarker>?) = semaphore.withPermit {
         this@coroutineScope.ensureActive()
-        computeSafely(computation)
+        // Let the pull handle failures like documentSymbol errors. Publishing a partial batch
+        // would mark missing symbols as up to date and suppress the next read's retry.
+        computation()
       }
 
       for ((symbol, parent) in scope.interfaceMembers) {
@@ -195,22 +195,6 @@ internal class LspInheritanceMarkersCache(
       work.awaitAll().flatten()
     }
   }
-
-  /**
-   * Isolates one marker computation, so one failure does not cancel the sibling computations.
-   */
-  private suspend fun <T> computeSafely(compute: suspend () -> T?): T? =
-    try {
-      compute()
-    }
-    catch (e: CancellationException) {
-      throw e
-    }
-    catch (e: Exception) {
-      if (e is ControlFlowException) throw e
-      thisLogger().warn("LSP inheritance marker computation failed", e)
-      null
-    }
 
   private suspend fun computeMethodDownMarker(
     lspDocument: LspDocument,
@@ -260,8 +244,16 @@ internal class LspInheritanceMarkersCache(
     return support.declarationTokens(psiFile)
   }
 
-  // Only accepted edits invalidate peers. Never propagate a refresh response back to its source.
-  override fun declarationsChanged(file: VirtualFile) {
+  internal fun affectsInheritance(file: VirtualFile): Boolean {
+    if (project.isDisposed || !file.isValid || file.isDirectory) return false
+    val support = lspServer.descriptor.lspCustomization.inheritanceMarkersCustomizer as? LspInheritanceMarkersSupport
+    return support?.affectsInheritance(project, file) == true
+  }
+
+  // Accepted edits exclude their source. VFS batches don't have a single source editor.
+  override fun declarationsChanged(file: VirtualFile) = refreshOpenEditors(file)
+
+  internal fun refreshOpenEditors(exclude: VirtualFile? = null) {
     runInEdt {
       if (project.isDisposed) return@runInEdt
       val manager = FileEditorManager.getInstance(project)
@@ -272,7 +264,8 @@ internal class LspInheritanceMarkersCache(
         EditorTracker.getInstance(project).activeEditors.mapNotNullTo(visible) { it.virtualFile }
       }
       for ((peer, editors) in manager.allEditors.filterIsInstance<TextEditor>().groupBy { it.file }) {
-        if (peer == null || peer == file || !isSupportedForFile(peer)) continue
+        ProgressManager.checkCanceled()
+        if (peer == null || peer == exclude || !isSupportedForFile(peer)) continue
         if (peer in visible) {
           editors.forEach { it.getUserData(pendingRefresh)?.let(Disposer::dispose) }
           forceFullRepull(peer)

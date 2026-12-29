@@ -180,7 +180,13 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
    */
   @RequiresEdt
   fun onDocumentChanged(event: DocumentEvent, file: VirtualFile) {
-    if (server.textDocumentSyncKind == TextDocumentSyncKind.Full && isFileOpened(file)) {
+    // A refactoring can edit an unopened file before the asynchronous didOpen (IJPL-255205).
+    if (!isFileOpened(file)) {
+      val markers = server.highlightingCacheRegistry.inheritanceMarkersCache
+      if (markers.affectsInheritance(file)) markers.refreshOpenEditors()
+      return
+    }
+    if (server.textDocumentSyncKind == TextDocumentSyncKind.Full) {
       server.documentMapping.getAdapterForFile(file).sendDidChangeFull(server, file, event.document)
     }
   }
