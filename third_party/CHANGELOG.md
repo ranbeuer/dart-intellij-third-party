@@ -3,7 +3,7 @@
 ### Added
 
 ### Changed
-- With experimental LSP enabled, Dart gutter icons navigate to subclasses and overriding members. Gutter icons and Type Hierarchy ignore newly reported subtypes in deleted local files when no valid virtual file remains. They also recover from a transient `ContentModified` subtype error when the declaration document is unchanged.
+- With experimental LSP enabled, Go to Implementation gutter icons use LSP for files with up to 200 eligible symbols by default (#47)
 - Parameter info (signature help) via LSP is now enabled for all users (#956)
 - Updating Dart imports when renaming or moving files and directories via LSP (`workspace/willRenameFiles`) is now enabled for all users, including directory moves and multi-file moves (#865)
 - Migrating server lifecycle actions (`Restart Dart Analysis Server`, `Reanalyze Dart Sources`, and cache invalidation) to LSP (`dart/reanalyze` requires Dart SDK 3.14.0-252.0.dev or newer) (#830)

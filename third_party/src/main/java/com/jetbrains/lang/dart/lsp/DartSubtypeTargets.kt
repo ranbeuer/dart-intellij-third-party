@@ -29,22 +29,37 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.Executor
 
 /**
- * A subtype reply can precede the analyzer's filesystem removal event. Check new replies
- * before the inheritance gutter or Type Hierarchy consumes them, without refreshing either cache.
+ * With experimental LSP enabled, check new subtype replies for both the inheritance gutter
+ * and Type Hierarchy. The analyzer can reply before processing a filesystem removal.
+ * Neither consumer's cache is refreshed here.
  */
 internal class DartSubtypeTargets(
     private val project: Project,
     private val executor: () -> Executor = { AppExecutorUtil.getAppExecutorService() },
 ) {
+    private class ServiceProxy(val delegate: TextDocumentService, val proxy: TextDocumentService)
+
     fun wrap(server: DartLanguageServer): DartLanguageServer {
+        val lock = Any()
+        var cached: ServiceProxy? = null
         return intercept(DartLanguageServer::class.java, server, "getTextDocumentService") {
+            // The getter can return a different service. Never redirect a proxy already handed out.
             val service = server.textDocumentService
-            intercept(TextDocumentService::class.java, service, "typeHierarchySubtypes") { args ->
-                val params = args.single() as TypeHierarchySubtypesParams
-                if (enabled()) subtypes(service, params) else service.typeHierarchySubtypes(params)
+            synchronized(lock) {
+                val current = cached
+                if (current != null && current.delegate === service) return@synchronized current.proxy
+                val proxy = wrapService(service)
+                cached = ServiceProxy(service, proxy)
+                proxy
             }
         }
     }
+
+    private fun wrapService(service: TextDocumentService): TextDocumentService =
+        intercept(TextDocumentService::class.java, service, "typeHierarchySubtypes") { args ->
+            val params = args.single() as TypeHierarchySubtypesParams
+            if (enabled()) subtypes(service, params) else service.typeHierarchySubtypes(params)
+        }
 
     // Kotlin delegation would run LSP4J's Java default methods instead of forwarding them to the RPC proxy.
     private fun <T> intercept(type: Class<T>, original: T, name: String, handle: (Array<out Any?>) -> Any?): T =

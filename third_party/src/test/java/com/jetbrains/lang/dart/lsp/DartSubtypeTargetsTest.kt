@@ -61,24 +61,31 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
         }
     }
 
-    private fun server(adapter: DartSubtypeTargets? = null): DartLanguageServer {
-        val text = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(TextDocumentService::class.java)) { _, method, args ->
+    private fun textService(hoverResponse: CompletableFuture<Hover>): TextDocumentService =
+        Proxy.newProxyInstance(javaClass.classLoader, arrayOf(TextDocumentService::class.java)) { _, method, args ->
             when (method.name) {
                 "typeHierarchySubtypes" -> {
                     assertSame(params, args[0])
                     calls++
                     pending
                 }
-                "hover" -> hover
+                "hover" -> hoverResponse
                 else -> error("Unexpected request $method")
             }
         } as TextDocumentService
+
+    private fun server(adapter: DartSubtypeTargets? = null): DartLanguageServer {
+        val text = textService(hover)
+        return serverWithService(adapter) {
+            getters++
+            text
+        }
+    }
+
+    private fun serverWithService(adapter: DartSubtypeTargets? = null, service: () -> TextDocumentService): DartLanguageServer {
         val original = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(DartLanguageServer::class.java)) { _, method, _ ->
             when (method.name) {
-                "getTextDocumentService" -> {
-                    getters++
-                    text
-                }
+                "getTextDocumentService" -> service()
                 "initialized" -> {
                     notifications++
                     null
@@ -352,6 +359,49 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
         assertEquals(0, getters)
         assertSame(hover, server.textDocumentService.hover(HoverParams()))
         assertEquals(1, getters)
+    }
+
+    fun testReusesServiceProxyAcrossFlagChangesWithoutFreezingSubtypePolicy() {
+        val server = server()
+        val text = server.textDocumentService
+        DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
+        assertTrue("Disabling the flag replaced the service proxy", text === server.textDocumentService)
+        assertSame(pending, text.typeHierarchySubtypes(params))
+        DartConfigurable.setExperimentalLspFeaturesEnabled(project, true)
+        assertTrue("Re-enabling the flag replaced the service proxy", text === server.textDocumentService)
+        val result = text.typeHierarchySubtypes(params)
+        pending.complete(listOf(target(dir.resolve("deleted.dart").toUri().toString())))
+        await(result)
+        assertTrue(result.getNow(null).isEmpty())
+        assertEquals(3, getters)
+        assertEquals(2, calls)
+    }
+
+    fun testServiceReplacementDoesNotRetargetEarlierProxies() {
+        var delegate = textService(hover)
+        val server = serverWithService { delegate }
+        val original = server.textDocumentService
+        val replacementHover = CompletableFuture<Hover>()
+        delegate = textService(replacementHover)
+        val replacement = server.textDocumentService
+        assertTrue("A new delegate needs its own proxy", original !== replacement)
+        assertTrue("The replacement proxy was not reused", replacement === server.textDocumentService)
+        assertSame(hover, original.hover(HoverParams()))
+        assertSame(replacementHover, replacement.hover(HoverParams()))
+    }
+
+    fun testConcurrentFirstAccessSharesOneProxyPerConnection() {
+        val adapter = DartSubtypeTargets(project)
+        val delegate = textService(hover)
+        val server = serverWithService(adapter) { delegate }
+        val start = CompletableFuture<Unit>()
+        val requests = List(16) { start.thenApplyAsync { server.textDocumentService } }
+        start.complete(Unit)
+        await(CompletableFuture.allOf(*requests.toTypedArray()))
+        val text = server.textDocumentService
+        assertTrue("Concurrent getters returned different proxies", requests.all { it.getNow(null) === text })
+        assertTrue("Two connections shared a proxy", text !== serverWithService(adapter) { delegate }.textDocumentService)
+        assertSame(hover, text.hover(HoverParams()))
     }
 
     fun testRejectedSchedulingCannotStrandTheResponse() {
