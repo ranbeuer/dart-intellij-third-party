@@ -1,8 +1,6 @@
 // Copyright 2000-2024 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
 package com.jetbrains.lang.dart.ide.actions;
 
-import com.intellij.codeInsight.hint.HintManager;
-import com.intellij.codeInsight.hint.HintManagerImpl;
 import com.intellij.codeInsight.hint.HintUtil;
 import com.intellij.openapi.actionSystem.*;
 import com.intellij.openapi.application.ApplicationManager;
@@ -16,6 +14,9 @@ import com.intellij.openapi.project.DumbAware;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.roots.ProjectFileIndex;
 import com.intellij.openapi.roots.ProjectRootManager;
+import com.intellij.openapi.ui.popup.Balloon;
+import com.intellij.openapi.ui.popup.JBPopupFactory;
+import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.util.NlsContexts;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiDocumentManager;
@@ -23,8 +24,10 @@ import com.intellij.psi.PsiFile;
 import com.intellij.psi.search.FileTypeIndex;
 import com.intellij.psi.search.GlobalSearchScope;
 import com.intellij.psi.search.GlobalSearchScopesCore;
-import com.intellij.ui.LightweightHint;
+import com.intellij.ui.JBColor;
 import com.intellij.util.SmartList;
+import com.intellij.util.ui.JBUI;
+import com.intellij.util.ui.UIUtil;
 import com.jetbrains.lang.dart.DartFileType;
 import com.jetbrains.lang.dart.analytics.Analytics;
 import com.jetbrains.lang.dart.analytics.AnalyticsData;
@@ -36,6 +39,10 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import javax.swing.*;
+import javax.swing.border.Border;
+import javax.swing.border.CompoundBorder;
+import javax.swing.border.LineBorder;
+import java.awt.Color;
 import java.util.List;
 
 /**
@@ -43,6 +50,8 @@ import java.util.List;
  * or a group of selected Dart files.
  */
 public abstract class AbstractDartFileProcessingAction extends AnAction implements DumbAware {
+
+  private static final int HINT_TIMEOUT_MS = 4000;
 
   @Override
   public @NotNull ActionUpdateThread getActionUpdateThread() {
@@ -122,13 +131,58 @@ public abstract class AbstractDartFileProcessingAction extends AnAction implemen
   }
 
   public static void showHintLater(final @NotNull Editor editor, final @NotNull @NlsContexts.HintText String text, final boolean error) {
+    // ModalityState.nonModal(): when the action ran under a modal progress dialog (e.g. Sort Members over LSP),
+    // the hint is shown only after the dialog has closed.
     ApplicationManager.getApplication().invokeLater(() -> {
-      final JComponent component = error ? HintUtil.createErrorLabel(text) : HintUtil.createInformationLabel(text);
-      final LightweightHint hint = new LightweightHint(component);
-      HintManagerImpl.getInstanceImpl().showEditorHint(hint, editor, HintManager.UNDER, HintManager.HIDE_BY_ANY_KEY |
-                                                                                        HintManager.HIDE_BY_TEXT_CHANGE |
-                                                                                        HintManager.HIDE_BY_SCROLLING, 0, false);
+      if (editor.isDisposed() || !editor.getComponent().isShowing()) return;
+      final JComponent label = error ? HintUtil.createErrorLabel(text) : HintUtil.createInformationLabel(text);
+      final Color fillColor = label.getBackground();
+      final Color borderColor = findLineBorderColor(label.getBorder());
+      // The balloon paints the background, border and insets.
+      label.setBorder(null);
+      UIUtil.setNotOpaqueRecursively(label);
+      // A balloon rather than an editor hint: the latter is shown as an IDE tooltip, which IdeTooltipManager hides as soon as
+      // the mouse moves over any component with a tooltip (e.g. right after picking the action from the main menu).
+      final Balloon balloon = JBPopupFactory.getInstance().createBalloonBuilder(label)
+        .setFillColor(fillColor)
+        .setBorderColor(borderColor)
+        .setBorderInsets(JBUI.insets(8, 18))
+        .setShowCallout(true)
+        // Same shape as IDE tooltips (IdeTooltipManager): rounded corners, smoothly joined to the pointer.
+        .setCornerRadius(JBUI.scale(8))
+        .setPointerSize(JBUI.size(16, 8))
+        .setHideOnKeyOutside(true)
+        .setHideOnClickOutside(true)
+        .setHideOnAction(true)
+        .setAnimationCycle(0)
+        .createBalloon();
+      // The builder's fade-out time is not reliable for this kind of balloon, so hide it explicitly.
+      final Timer timer = new Timer(HINT_TIMEOUT_MS, e -> balloon.hide());
+      timer.setRepeats(false);
+      Disposer.register(balloon, timer::stop);
+      final Project project = editor.getProject();
+      if (project != null) {
+        // Closing the project hides the balloon and stops its timer.
+        Disposer.register(project, balloon);
+      }
+      balloon.show(JBPopupFactory.getInstance().guessBestPopupLocation(editor), Balloon.Position.below);
+      timer.start();
     }, ModalityState.nonModal(), o -> editor.isDisposed() || !editor.getComponent().isShowing());
+  }
+
+  /** Color of the (possibly nested in a {@link CompoundBorder}) {@link LineBorder} of a hint label. */
+  private static @NotNull Color findLineBorderColor(final @Nullable Border border) {
+    final Color color = findLineBorderColorOrNull(border);
+    return color != null ? color : JBColor.border();
+  }
+
+  private static @Nullable Color findLineBorderColorOrNull(final @Nullable Border border) {
+    if (border instanceof LineBorder line) return line.getLineColor();
+    if (border instanceof CompoundBorder compound) {
+      final Color outer = findLineBorderColorOrNull(compound.getOutsideBorder());
+      return outer != null ? outer : findLineBorderColorOrNull(compound.getInsideBorder());
+    }
+    return null;
   }
 
   protected static @NotNull List<VirtualFile> getApplicableVirtualFiles(final @NotNull Project project,
