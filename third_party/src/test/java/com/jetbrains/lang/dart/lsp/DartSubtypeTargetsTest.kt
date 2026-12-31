@@ -5,13 +5,20 @@
  */
 package com.jetbrains.lang.dart.lsp
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.platform.dartlsp.api.Lsp4jServer
+import com.intellij.platform.dartlsp.api.LspServer
+import com.intellij.platform.dartlsp.api.LspServerState
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.jetbrains.lang.dart.sdk.DartConfigurable
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.future.await
 import org.eclipse.lsp4j.Hover
 import org.eclipse.lsp4j.HoverParams
 import org.eclipse.lsp4j.InitializedParams
@@ -38,6 +45,9 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
     private var pending = CompletableFuture<List<TypeHierarchyItem>>()
     private val hover = CompletableFuture<Hover>()
     private val custom = CompletableFuture<Any>()
+    private lateinit var owner: TestOwner
+    private lateinit var adapter: DartSubtypeTargets
+    private var synchronousFailure: IllegalStateException? = null
     private var notifications = 0
     private var getters = 0
     @Volatile private var calls = 0
@@ -47,6 +57,8 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
 
     override fun setUp() {
         super.setUp()
+        owner = TestOwner()
+        adapter = DartSubtypeTargets(project, { owner })
         dir = Files.createTempDirectory("adapter-targets")
         enabled = DartConfigurable.isExperimentalLspFeaturesEnabled(project)
         DartConfigurable.setExperimentalLspFeaturesEnabled(project, true)
@@ -54,11 +66,43 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
 
     override fun tearDown() {
         try {
+            adapter.serverStopped()
             DartConfigurable.setExperimentalLspFeaturesEnabled(project, enabled)
             dir.toFile().deleteRecursively()
         } finally {
             super.tearDown()
         }
+    }
+
+    private inner class TestOwner : LspServer {
+        override val project get() = this@DartSubtypeTargetsTest.project
+        override val providerClass = DartLspServerSupportProvider::class.java
+        override val descriptor = DartLspServerDescriptor(project)
+        override val initializeResult = null
+        @Volatile override var state = LspServerState.Running
+        lateinit var connection: DartLanguageServer
+        val queued = CompletableFuture<Unit>()
+        val finished = CompletableFuture<Unit>()
+        var gate: CompletableDeferred<Unit>? = null
+        var skip = false
+
+        override suspend fun <T> sendRequest(lsp4jSender: (Lsp4jServer) -> CompletableFuture<T>): T? {
+            queued.complete(Unit)
+            try {
+                gate?.await()
+                if (skip) return null
+                assertFalse(ApplicationManager.getApplication().isReadAccessAllowed)
+                return lsp4jSender(connection).await()
+            } finally {
+                finished.complete(Unit)
+            }
+        }
+
+        override fun sendNotification(lsp4jSender: (Lsp4jServer) -> Unit) = error("Unexpected notification")
+        override fun <T> sendRequestSync(timeoutMs: Int, lsp4jSender: (Lsp4jServer) -> CompletableFuture<T>): T? =
+            error("Synchronous request")
+        override fun getDocumentIdentifier(file: VirtualFile) = error("Unexpected document lookup")
+        override fun getDocumentVersion(document: Document) = error("Unexpected version lookup")
     }
 
     private fun textService(hoverResponse: CompletableFuture<Hover>): TextDocumentService =
@@ -67,6 +111,7 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
                 "typeHierarchySubtypes" -> {
                     assertSame(params, args[0])
                     calls++
+                    synchronousFailure?.let { throw it }
                     pending
                 }
                 "hover" -> hoverResponse
@@ -74,7 +119,7 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
             }
         } as TextDocumentService
 
-    private fun server(adapter: DartSubtypeTargets? = null): DartLanguageServer {
+    private fun server(adapter: DartSubtypeTargets? = this.adapter): DartLanguageServer {
         val text = textService(hover)
         return serverWithService(adapter) {
             getters++
@@ -94,7 +139,9 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
                 else -> error("Unexpected server method $method")
             }
         } as DartLanguageServer
-        return adapter?.wrap(original) ?: DartLspServerDescriptor(project).wrapLsp4jServer(original) as DartLanguageServer
+        val wrapped = adapter?.wrap(original) ?: owner.descriptor.wrapLsp4jServer(original) as DartLanguageServer
+        owner.connection = wrapped
+        return wrapped
     }
 
     private fun target(uriValue: String) = TypeHierarchyItem("Child", SymbolKind.Class, uriValue, range, range)
@@ -167,7 +214,7 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
     }
 
     fun testCustomRequestAndJavaDefaultHoverPassThrough() {
-        val server = server()
+        val server = server(null)
         assertSame(custom, server.reanalyze())
         assertSame(hover, server.textDocumentService.hover(HoverParams()))
     }
@@ -215,8 +262,93 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
         first.completeExceptionally(contentModified())
         await(result)
         assertEquals(2, calls)
+        assertTrue(owner.queued.isDone)
         assertSame(sentinel, result.getNow(null).single())
         assertEquals(1, getters)
+    }
+
+    fun testContentModifiedWithoutRunningOwnerDoesNotBypassTheRequestQueue() {
+        openParent()
+        val result = server(null).textDocumentService.typeHierarchySubtypes(params)
+        val first = pending
+        pending = CompletableFuture.completedFuture(listOf(target(params.item.uri)))
+        val failure = contentModified()
+        first.completeExceptionally(failure)
+        await(result)
+        assertEquals(1, calls)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+    }
+
+    fun testShutdownDropsQueuedRecoveryWithoutLeavingTheCallerPending() {
+        openParent()
+        owner.gate = CompletableDeferred()
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        pending.completeExceptionally(contentModified())
+        await(owner.queued)
+        adapter.serverStopped()
+        await(result)
+        assertTrue(result.isCancelled)
+        assertEquals(1, calls)
+    }
+
+    fun testServerStopsBetweenEnqueueAndDispatch() {
+        openParent()
+        val gate = CompletableDeferred<Unit>()
+        owner.gate = gate
+        val failure = contentModified()
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        pending.completeExceptionally(failure)
+        await(owner.queued)
+        owner.state = LspServerState.ShutdownNormally
+        gate.complete(Unit)
+        await(result)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+        assertEquals(1, calls)
+    }
+
+    fun testReplacementConnectionCannotReceiveAnOldRequest() {
+        openParent()
+        val original = server().textDocumentService
+        owner.connection = server()
+        val failure = contentModified()
+        val result = original.typeHierarchySubtypes(params)
+        pending.completeExceptionally(failure)
+        await(result)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+        assertEquals(1, calls)
+    }
+
+    fun testSkippedSendPreservesContentModified() {
+        openParent()
+        owner.skip = true
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        val failure = contentModified()
+        pending.completeExceptionally(failure)
+        await(result)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+        assertEquals(1, calls)
+    }
+
+    fun testNullRecoveryReplyRemainsNull() {
+        openParent()
+        val first = pending
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        pending = CompletableFuture.completedFuture(null)
+        first.completeExceptionally(contentModified())
+        await(result)
+        assertNull(result.getNow(null))
+        assertEquals(2, calls)
+    }
+
+    fun testSynchronousFailureCompletesTheQueuedRequestExceptionally() {
+        openParent()
+        val result = server().textDocumentService.typeHierarchySubtypes(params)
+        val failure = IllegalStateException("Connection unavailable")
+        synchronousFailure = failure
+        pending.completeExceptionally(contentModified())
+        await(result)
+        assertSame(failure, result.handle { _, error -> error }.getNow(null))
+        assertEquals(2, calls)
     }
 
     fun testRepeatedContentModifiedIsNotAnEmptySuccessOrAnUnboundedLoop() {
@@ -244,13 +376,16 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
 
     fun testParentEditedWhileRecoveryIsQueuedDoesNotReplay() {
         openParent()
-        val queue = mutableListOf<Runnable>()
-        val text = server(DartSubtypeTargets(project) { Executor { queue.add(it) } }).textDocumentService
+        val gate = CompletableDeferred<Unit>()
+        owner.gate = gate
+        val text = server().textDocumentService
         val result = text.typeHierarchySubtypes(params)
         val failure = contentModified()
         pending.completeExceptionally(failure)
+        await(owner.queued)
         WriteCommandAction.runWriteCommandAction(project) { parentDocument.insertString(0, "// moved\n") }
-        queue.single().run()
+        gate.complete(Unit)
+        await(result)
         assertEquals(1, calls)
         assertSame(failure, result.handle { _, error -> error }.getNow(null))
     }
@@ -306,13 +441,16 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
 
     fun testDisabledWhileRecoveringDoesNotSendAnotherRequest() {
         openParent()
-        val queue = mutableListOf<Runnable>()
-        val text = server(DartSubtypeTargets(project) { Executor { queue.add(it) } }).textDocumentService
+        val gate = CompletableDeferred<Unit>()
+        owner.gate = gate
+        val text = server().textDocumentService
         val result = text.typeHierarchySubtypes(params)
         val failure = contentModified()
         pending.completeExceptionally(failure)
+        await(owner.queued)
         DartConfigurable.setExperimentalLspFeaturesEnabled(project, false)
-        queue.single().run()
+        gate.complete(Unit)
+        await(result)
         assertSame(failure, result.handle { _, error -> error }.getNow(null))
         assertEquals(1, calls)
     }
@@ -332,12 +470,16 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
 
     fun testCancellationBeforeRecoveryPreventsAnotherRequest() {
         openParent()
-        val queue = mutableListOf<Runnable>()
-        val text = server(DartSubtypeTargets(project) { Executor { queue.add(it) } }).textDocumentService
+        val gate = CompletableDeferred<Unit>()
+        owner.gate = gate
+        val text = server().textDocumentService
         val result = text.typeHierarchySubtypes(params)
         pending.completeExceptionally(contentModified())
+        await(owner.queued)
         assertTrue(result.cancel(true))
-        queue.single().run()
+        gate.complete(Unit)
+        await(owner.finished)
+        assertTrue(result.isCancelled)
         assertEquals(1, calls)
     }
 
@@ -391,7 +533,7 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
     }
 
     fun testConcurrentFirstAccessSharesOneProxyPerConnection() {
-        val adapter = DartSubtypeTargets(project)
+        val adapter = DartSubtypeTargets(project, { owner })
         val delegate = textService(hover)
         val server = serverWithService(adapter) { delegate }
         val start = CompletableFuture<Unit>()
@@ -406,12 +548,12 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
 
     fun testRejectedSchedulingCannotStrandTheResponse() {
         val failure = RejectedExecutionException("Executor unavailable")
-        assertRejected(failure, DartSubtypeTargets(project) { throw failure })
+        assertRejected(failure, DartSubtypeTargets(project, { owner }) { throw failure })
     }
 
     fun testRejectedSubmissionCannotStrandTheResponse() {
         val failure = RejectedExecutionException("Task rejected")
-        assertRejected(failure, DartSubtypeTargets(project) { Executor { throw failure } })
+        assertRejected(failure, DartSubtypeTargets(project, { owner }) { Executor { throw failure } })
     }
 
     private fun assertRejected(failure: RejectedExecutionException, adapter: DartSubtypeTargets) {
@@ -428,7 +570,7 @@ class DartSubtypeTargetsTest : BasePlatformTestCase() {
 
     fun testCancelWhileFilteringIsQueued() {
         val queue = mutableListOf<Runnable>()
-        val service = server(DartSubtypeTargets(project) { Executor { queue.add(it) } }).textDocumentService
+        val service = server(DartSubtypeTargets(project, { owner }) { Executor { queue.add(it) } }).textDocumentService
         val result = service.typeHierarchySubtypes(params)
         pending.complete(listOf(target("dart:core")))
         assertFalse(result.isDone)

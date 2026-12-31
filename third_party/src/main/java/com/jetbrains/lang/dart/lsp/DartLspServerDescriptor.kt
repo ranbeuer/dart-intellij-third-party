@@ -37,6 +37,7 @@ import com.intellij.platform.dartlsp.api.Lsp4jServer
 import com.intellij.platform.dartlsp.api.LspCommunicationChannel
 import com.intellij.platform.dartlsp.api.LspServer
 import com.intellij.platform.dartlsp.api.LspServerListener
+import com.intellij.platform.dartlsp.api.LspServerManager
 import com.intellij.platform.dartlsp.api.LspServerNotificationsHandler
 import com.intellij.platform.dartlsp.api.ProjectWideLspServerDescriptor
 import com.jetbrains.lang.dart.analyzer.DartLocalFileInfo
@@ -153,13 +154,25 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
 
     override val lsp4jServerClass: Class<out Lsp4jServer> = DartLanguageServer::class.java
 
-    override fun wrapLsp4jServer(lsp4jServer: Lsp4jServer): Lsp4jServer =
-        DartSubtypeTargets(project).wrap(lsp4jServer as DartLanguageServer)
+    @Volatile private var subtypeTargets: DartSubtypeTargets? = null
+
+    override fun wrapLsp4jServer(lsp4jServer: Lsp4jServer): Lsp4jServer {
+        val targets = DartSubtypeTargets(project, owner = {
+            LspServerManager.getInstance(project).getServersForProvider(DartLspServerSupportProvider::class.java)
+                .singleOrNull { it.descriptor === this }
+        })
+        subtypeTargets = targets
+        return targets.wrap(lsp4jServer as DartLanguageServer)
+    }
 
     override fun createLsp4jClient(handler: LspServerNotificationsHandler): Lsp4jClient =
         DartLsp4jClient(project, handler)
 
     override val lspServerListener: LspServerListener = object : LspServerListener {
+        override fun serverStopped(shutdownNormally: Boolean) {
+            subtypeTargets?.serverStopped()
+        }
+
         override fun serverInitialized(params: InitializeResult) {
             // If the Dart Tooling Daemon (DTD) started before the LSP server (or if the LSP server was
             // restarted), connect the newly initialized LSP server to the running DTD instance.

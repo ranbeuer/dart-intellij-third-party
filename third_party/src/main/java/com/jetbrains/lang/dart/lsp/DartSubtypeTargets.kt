@@ -5,13 +5,23 @@
  */
 package com.jetbrains.lang.dart.lsp
 
+import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.application.ex.ApplicationManagerEx
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.platform.dartlsp.api.LspServer
+import com.intellij.platform.dartlsp.api.LspServerState
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.jetbrains.lang.dart.sdk.DartConfigurable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.future.future
+import kotlinx.coroutines.isActive
 import org.eclipse.lsp4j.TypeHierarchyItem
 import org.eclipse.lsp4j.TypeHierarchySubtypesParams
 import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
@@ -35,39 +45,45 @@ import java.util.concurrent.Executor
  */
 internal class DartSubtypeTargets(
     private val project: Project,
+    private val owner: () -> LspServer?,
     private val executor: () -> Executor = { AppExecutorUtil.getAppExecutorService() },
 ) {
+    // shutdownNow can discard an enqueued sender without completing its future.
+    private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    fun serverStopped() = recoveryScope.cancel()
+
     private class ServiceProxy(val delegate: TextDocumentService, val proxy: TextDocumentService)
 
     fun wrap(server: DartLanguageServer): DartLanguageServer {
         val lock = Any()
         var cached: ServiceProxy? = null
-        return intercept(DartLanguageServer::class.java, server, "getTextDocumentService") {
+        return intercept(DartLanguageServer::class.java, server, "getTextDocumentService") { connection, _ ->
             // The getter can return a different service. Never redirect a proxy already handed out.
             val service = server.textDocumentService
             synchronized(lock) {
                 val current = cached
                 if (current != null && current.delegate === service) return@synchronized current.proxy
-                val proxy = wrapService(service)
+                val proxy = wrapService(connection, service)
                 cached = ServiceProxy(service, proxy)
                 proxy
             }
         }
     }
 
-    private fun wrapService(service: TextDocumentService): TextDocumentService =
-        intercept(TextDocumentService::class.java, service, "typeHierarchySubtypes") { args ->
+    private fun wrapService(connection: DartLanguageServer, service: TextDocumentService): TextDocumentService =
+        intercept(TextDocumentService::class.java, service, "typeHierarchySubtypes") { _, args ->
             val params = args.single() as TypeHierarchySubtypesParams
-            if (enabled()) subtypes(service, params) else service.typeHierarchySubtypes(params)
+            if (enabled()) subtypes(connection, service, params) else service.typeHierarchySubtypes(params)
         }
 
     // Kotlin delegation would run LSP4J's Java default methods instead of forwarding them to the RPC proxy.
-    private fun <T> intercept(type: Class<T>, original: T, name: String, handle: (Array<out Any?>) -> Any?): T =
+    private fun <T> intercept(type: Class<T>, original: T, name: String, handle: (T, Array<out Any?>) -> Any?): T =
         type.cast(Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { proxy, method, args ->
             when (method.name) {
                 "equals" -> proxy === args?.firstOrNull()
                 "hashCode" -> System.identityHashCode(proxy)
-                name -> handle(args ?: emptyArray())
+                name -> handle(type.cast(proxy), args ?: emptyArray())
                 else -> try {
                     method.invoke(original, *(args ?: emptyArray()))
                 } catch (e: InvocationTargetException) {
@@ -78,7 +94,11 @@ internal class DartSubtypeTargets(
 
     private fun enabled() = !project.isDisposed && DartConfigurable.isExperimentalLspFeaturesEnabled(project)
 
-    private fun subtypes(service: TextDocumentService, params: TypeHierarchySubtypesParams): CompletableFuture<List<TypeHierarchyItem>> {
+    private fun subtypes(
+        connection: DartLanguageServer,
+        service: TextDocumentService,
+        params: TypeHierarchySubtypesParams,
+    ): CompletableFuture<List<TypeHierarchyItem>> {
         val result = CompletableFuture<List<TypeHierarchyItem>>()
         fun request(): CompletableFuture<List<TypeHierarchyItem>> {
             val response = service.typeHierarchySubtypes(params)
@@ -95,13 +115,32 @@ internal class DartSubtypeTargets(
                 sourceUnchanged == null || result.isCancelled) {
                 return@exceptionallyCompose CompletableFuture.failedFuture(cause)
             }
-            CompletableFuture.completedFuture(Unit).thenComposeAsync({
-                if (result.isCancelled || !enabled() || !sourceUnchanged()) throw cause
-                request().thenApply { targets ->
-                    if (!enabled() || !sourceUnchanged()) throw cause
-                    targets
+            val recovery = recoveryScope.future {
+                if (!enabled() || result.isCancelled) throw cause
+                val server = owner() ?: throw cause
+                if (server.state != LspServerState.Running) throw cause
+                var sent = false
+                val targets = server.sendRequest { active ->
+                    // Only dispatch through the original connection. Calling the wrapper again would recurse.
+                    // The executor needs a future even when the sender fails synchronously.
+                    try {
+                        if (active !== connection || !isActive || result.isCancelled || !enabled() ||
+                            server.state != LspServerState.Running || !sourceUnchanged()) {
+                            CompletableFuture.failedFuture(cause)
+                        } else {
+                            sent = true
+                            request()
+                        }
+                    } catch (failure: Exception) {
+                        CompletableFuture.failedFuture(failure)
+                    }
                 }
-            }, executor())
+                // A skipped send and a legitimate null reply both return null from sendRequest.
+                if (!sent || !enabled() || server.state != LspServerState.Running || !sourceUnchanged()) throw cause
+                targets
+            }
+            result.whenComplete { _, _ -> if (result.isCancelled) recovery.cancel(true) }
+            recovery
         }
         return filter(response, result)
     }
@@ -110,12 +149,26 @@ internal class DartSubtypeTargets(
     private fun sourceGuard(item: TypeHierarchyItem): (() -> Boolean)? {
         if (item.data == null) return null
         val path = localPath(item.uri) ?: return null
-        val file = LocalFileSystem.getInstance().findFileByPathIfCached(FileUtil.toSystemIndependentName(path.toString())) ?: return null
-        val manager = FileDocumentManager.getInstance()
-        val document = manager.getCachedDocument(file) ?: return null
-        val stamp = document.modificationStamp
-        val url = file.url
-        return { file.isValid && file.url == url && manager.getCachedDocument(file) === document && document.modificationStamp == stamp }
+        return tryRead {
+            val file = LocalFileSystem.getInstance().findFileByPathIfCached(FileUtil.toSystemIndependentName(path.toString()))
+                ?: return@tryRead null
+            val manager = FileDocumentManager.getInstance()
+            val document = manager.getCachedDocument(file) ?: return@tryRead null
+            val stamp = document.modificationStamp
+            val url = file.url
+            return@tryRead {
+                tryRead {
+                    file.isValid && file.url == url && manager.getCachedDocument(file) === document && document.modificationStamp == stamp
+                } == true
+            }
+        }
+    }
+
+    // Do not block the LSP request queue behind a pending write action.
+    private fun <T> tryRead(action: () -> T): T? {
+        var value: T? = null
+        ApplicationManagerEx.getApplicationEx().tryRunReadAction { value = action() }
+        return value
     }
 
     private fun filter(
@@ -128,7 +181,7 @@ internal class DartSubtypeTargets(
                 targets.filterNot {
                     ProgressManager.checkCanceled()
                     if (result.isCancelled || project.isDisposed) throw CancellationException()
-                    missingLocalFile(it.uri)
+                    missingLocalFile(it.uri, result)
                 }
             }, executor())
         }.whenComplete { filtered, problem ->
@@ -151,11 +204,13 @@ internal class DartSubtypeTargets(
         }
     }
 
-    private fun missingLocalFile(value: String?): Boolean {
+    private fun missingLocalFile(value: String?, result: CompletableFuture<*>): Boolean {
         val path = localPath(value) ?: return false
         return try {
             // Missing on disk is not enough: an unsaved editor may still own a valid virtual file.
-            Files.notExists(path, LinkOption.NOFOLLOW_LINKS) && LocalFileSystem.getInstance().findFileByNioFile(path)?.isValid != true
+            Files.notExists(path, LinkOption.NOFOLLOW_LINKS) && ReadAction.nonBlocking<Boolean> {
+                LocalFileSystem.getInstance().findFileByNioFile(path)?.isValid != true
+            }.expireWhen { result.isCancelled || project.isDisposed }.executeSynchronously()
         } catch (_: IllegalArgumentException) {
             false
         } catch (_: SecurityException) {
