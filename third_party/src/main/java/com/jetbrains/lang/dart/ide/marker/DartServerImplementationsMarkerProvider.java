@@ -18,6 +18,7 @@ import com.jetbrains.lang.dart.analyzer.DartServerData;
 import com.jetbrains.lang.dart.ide.actions.DartInheritorsSearcher;
 import com.jetbrains.lang.dart.psi.DartComponent;
 import com.jetbrains.lang.dart.psi.DartComponentName;
+import com.jetbrains.lang.dart.sdk.DartConfigurable;
 import com.jetbrains.lang.dart.util.DartResolveUtil;
 import org.dartlang.analysis.server.protocol.TypeHierarchyItem;
 import org.jetbrains.annotations.NotNull;
@@ -33,6 +34,7 @@ public final class DartServerImplementationsMarkerProvider implements LineMarker
     if (!(element instanceof DartComponentName name)) {
       return null;
     }
+    if (DartConfigurable.isExperimentalLspFeaturesEnabled(name.getProject())) return null;
     return createMarker(name);
   }
 

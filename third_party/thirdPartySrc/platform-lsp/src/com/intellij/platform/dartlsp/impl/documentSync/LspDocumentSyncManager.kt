@@ -64,6 +64,7 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
       server.documentMapping.getAdapterForFile(file).sendDidOpen(server, file, document)
 
       server.notifyFileOpened(file)
+      server.highlightingCacheRegistry.inheritanceMarkersCache.schedulePull(file)
       application.messageBus.syncPublisher(BreadcrumbsXmlWrapper.FORCE_RELOAD_BREADCRUMBS).run()
     }
     else {
@@ -77,6 +78,7 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
       server.logError("close() cannot be called for files that haven't been opened. Ignoring: $file")
       return
     }
+    server.fileClosed(file)
 
     val document = FileDocumentManager.getInstance().getDocument(file)
     if (document == null) {

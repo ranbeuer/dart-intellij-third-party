@@ -1,0 +1,1307 @@
+diff --git a/resources/dart-lsp-impl.xml b/resources/dart-lsp-impl.xml
+index 4aaa434..ca637b3 100644
+--- a/resources/dart-lsp-impl.xml
++++ b/resources/dart-lsp-impl.xml
+@@ -2,6 +2,10 @@
+
+   <extensions defaultExtensionNs="com.intellij">
+     <registryKey defaultValue="100" description="LSP server connect timeout" key="dart.lsp.server.connect.timeout"/>
++    <registryKey key="dart.lsp.inheritance.markers.max.symbols" defaultValue="200"
++                 description="Maximum symbol count per file for the LSP inheritance gutter markers"/>
++    <registryKey key="dart.lsp.inheritance.markers.quiescence.ms" defaultValue="1000"
++                 description="How long the document must stay stable before an LSP inheritance markers pull, in milliseconds"/>
+     <notificationGroup id="Dart: LSP window/showMessage"
+                        displayType="BALLOON"
+                        bundle="messages.DartLspBundle"
+@@ -41,6 +45,8 @@
+              key="completion"
+              order="after priority, before prefix"
+              implementationClass="com.intellij.platform.dartlsp.impl.features.completion.LspCompletionWeigher"/>
++    <codeInsight.lineMarkerProvider language=""
++                                    implementationClass="com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceLineMarkerProvider"/>
+     <codeInsight.codeVisionProvider implementation="com.intellij.platform.dartlsp.impl.features.codeLens.LspCodeVisionProvider"/>
+     <config.codeVisionGroupSettingProvider implementation="com.intellij.platform.dartlsp.impl.features.codeLens.LspCodeVisionGroupSettingProvider"/>
+     <codeInsight.inlayProviderFactory implementation="com.intellij.platform.dartlsp.impl.features.inlayHint.LspInlayHintsProviderFactory"/>
+diff --git a/src/com/intellij/platform/dartlsp/api/LspServerManagerListener.kt b/src/com/intellij/platform/dartlsp/api/LspServerManagerListener.kt
+index 9451035..12f2b7a 100644
+--- a/src/com/intellij/platform/dartlsp/api/LspServerManagerListener.kt
++++ b/src/com/intellij/platform/dartlsp/api/LspServerManagerListener.kt
+@@ -9,6 +9,10 @@ import java.util.EventListener
+ interface LspServerManagerListener : EventListener {
+   fun serverStateChanged(lspServer: LspServer) {}
+   fun fileOpened(lspServer: LspServer, file: VirtualFile) {}
++
++  /** The client has sent `textDocument/didClose` for [file]. */
++  fun fileClosed(lspServer: LspServer, file: VirtualFile) {}
++
+   fun fileEdited(lspServer: LspServer, file: VirtualFile) {}
+   fun diagnosticsReceived(lspServer: LspServer, file: VirtualFile) {}
+   fun documentLinksReceived(lspServer: LspServer, file: VirtualFile) {}
+diff --git a/src/com/intellij/platform/dartlsp/api/customization/LspCustomization.kt b/src/com/intellij/platform/dartlsp/api/customization/LspCustomization.kt
+index 03fdea3..2813cad 100644
+--- a/src/com/intellij/platform/dartlsp/api/customization/LspCustomization.kt
++++ b/src/com/intellij/platform/dartlsp/api/customization/LspCustomization.kt
+@@ -285,6 +285,26 @@ open class LspCustomization {
+    */
+   open val typeHierarchyCustomizer: LspTypeHierarchyCustomizer = LspTypeHierarchySupport()
+
++  /**
++   * Customizes the override/implement gutter icons (line markers). The feature is disabled by default.
++   * Implementations may override this property to:
++   * - return [LspInheritanceMarkersSupport] or a subclass of it to enable the LSP feature
++   *
++   * When enabled, the IDE finds the marker anchors with the
++   * [textDocument/documentSymbol](https://microsoft.github.io/language-server-protocol/specification/#textDocument_documentSymbol)
++   * request, and then computes one marker per symbol with the
++   * [textDocument/implementation](https://microsoft.github.io/language-server-protocol/specification/#textDocument_implementation)
++   * request for a method-like symbol, or the
++   * [textDocument/prepareTypeHierarchy](https://microsoft.github.io/language-server-protocol/specification/#textDocument_prepareTypeHierarchy)
++   * and `typeHierarchy/subtypes` requests for a class-like symbol.
++   * The per-symbol requests also respect [goToImplementationCustomizer] and [typeHierarchyCustomizer].
++   * Traffic gates keep the request count low: the IDE queries an interface member always,
++   * and a class method only when the class has subtypes.
++   *
++   * The feature is opt-in because one pull costs one request per queried symbol, and server speed varies.
++   */
++  open val inheritanceMarkersCustomizer: LspInheritanceMarkersCustomizer = LspInheritanceMarkersDisabled
++
+   /**
+    * Shared customization for [documentSymbolCustomizer], [workspaceSymbolCustomizer], [callHierarchyCustomizer] and [typeHierarchyCustomizer].
+    */
+diff --git a/src/com/intellij/platform/dartlsp/api/customization/LspInheritanceMarkersCustomizer.kt b/src/com/intellij/platform/dartlsp/api/customization/LspInheritanceMarkersCustomizer.kt
+new file mode 100644
+index 0000000..8b7ae52
+--- /dev/null
++++ b/src/com/intellij/platform/dartlsp/api/customization/LspInheritanceMarkersCustomizer.kt
+@@ -0,0 +1,72 @@
++// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
++package com.intellij.platform.dartlsp.api.customization
++
++import com.intellij.openapi.vfs.VirtualFile
++import org.eclipse.lsp4j.Location
++import org.eclipse.lsp4j.SymbolKind
++
++/**
++ * Customizes the override/implement gutter icons (line markers) for LSP-backed files.
++ *
++ * The feature combines three standard LSP requests:
++ * - [textDocument/documentSymbol](https://microsoft.github.io/language-server-protocol/specification/#textDocument_documentSymbol)
++ *   provides the marker anchors.
++ * - [textDocument/implementation](https://microsoft.github.io/language-server-protocol/specification/#textDocument_implementation)
++ *   provides the "implemented/overridden by" targets for a method-like symbol.
++ * - [prepareTypeHierarchy](https://microsoft.github.io/language-server-protocol/specification/#textDocument_prepareTypeHierarchy)
++ *   with `typeHierarchy/subtypes` provides the "subtypes" targets for a class-like symbol.
++ *
++ * Traffic gates keep the per-symbol request count low.
++ * The IDE queries an interface member always.
++ * The IDE queries a class method only when `typeHierarchy/subtypes` confirmed that the class has subtypes.
++ * The IDE does not query a top-level function or a method of another container kind.
++ */
++sealed class LspInheritanceMarkersCustomizer
++
++open class LspInheritanceMarkersSupport : LspInheritanceMarkersCustomizer() {
++  /**
++   * Returns true if the IDE should ask the server for inheritance markers for the given file.
++   *
++   * One pull costs one `documentSymbol` request plus one request per queried symbol.
++   * Override this method to limit the feature to files where the server answers fast.
++   */
++  open fun shouldAskServerForMarkers(file: VirtualFile): Boolean = true
++
++  /**
++   * A method-like symbol gets an "implemented/overridden by" marker from the `textDocument/implementation` request.
++   */
++  open fun isMethodLikeSymbol(kind: SymbolKind): Boolean =
++    kind == SymbolKind.Method || kind == SymbolKind.Function
++
++  /**
++   * A class-like symbol gets a "subtypes" marker from the `typeHierarchy/subtypes` request.
++   */
++  open fun isClassLikeSymbol(kind: SymbolKind): Boolean =
++    kind == SymbolKind.Class || kind == SymbolKind.Interface || kind == SymbolKind.Struct
++}
++
++object LspInheritanceMarkersDisabled : LspInheritanceMarkersCustomizer()
++
++/**
++ * One computed gutter marker: the relation kind, the symbol it decorates, and the navigation targets.
++ */
++class LspInheritanceMarker(
++  val kind: LspInheritanceMarkerKind,
++  val symbolName: String,
++  val symbolKind: SymbolKind,
++  val targets: List<Location>,
++)
++
++enum class LspInheritanceMarkerKind {
++  /** An interface member that has implementations. Computed with `textDocument/implementation`. */
++  IMPLEMENTED_METHOD,
++
++  /** A class method that is overridden in a subclass. Computed with `textDocument/implementation`. */
++  OVERRIDDEN_METHOD,
++
++  /** An interface that has implementations. Computed with `typeHierarchy/subtypes`. */
++  IMPLEMENTED_CLASS,
++
++  /** A class that has subtypes. Computed with `typeHierarchy/subtypes`. */
++  SUBCLASSED_CLASS,
++}
+diff --git a/src/com/intellij/platform/dartlsp/impl/LspDocumentMapping.kt b/src/com/intellij/platform/dartlsp/impl/LspDocumentMapping.kt
+index 92f4c9f..40383ff 100644
+--- a/src/com/intellij/platform/dartlsp/impl/LspDocumentMapping.kt
++++ b/src/com/intellij/platform/dartlsp/impl/LspDocumentMapping.kt
+@@ -9,6 +9,7 @@ import com.intellij.openapi.fileEditor.FileDocumentManager
+ import com.intellij.openapi.progress.ProgressManager
+ import com.intellij.openapi.vfs.VirtualFile
+ import com.intellij.platform.dartlsp.api.LspServer
++import com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspPullResult
+ import com.intellij.platform.dartlsp.util.getLsp4jRange
+ import com.intellij.psi.impl.PsiDocumentManagerBase
+ import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
+@@ -138,6 +139,15 @@ internal fun <T> List<List<T>?>.aggregatePerDocumentResults(): List<T>? {
+   return filterNotNull().flatten()
+ }
+
++/**
++ * Like [aggregatePerDocumentResults], but wraps the outcome into an [LspPullResult]
++ * for [com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspPullHighlightingCache.sendRequest].
++ */
++internal fun <T> List<List<Pair<Range, T>>?>.aggregateToPullResult(): LspPullResult<T> {
++  val aggregated = aggregatePerDocumentResults() ?: return LspPullResult.Failed
++  return LspPullResult.Full(aggregated)
++}
++
+ /**
+  * Internal accessor for [LspDocumentMapping] from [LspServer] references in internal code.
+  */
+diff --git a/src/com/intellij/platform/dartlsp/impl/LspServerImpl.kt b/src/com/intellij/platform/dartlsp/impl/LspServerImpl.kt
+index 790055c..9d3cfe5 100644
+--- a/src/com/intellij/platform/dartlsp/impl/LspServerImpl.kt
++++ b/src/com/intellij/platform/dartlsp/impl/LspServerImpl.kt
+@@ -31,11 +31,13 @@ import com.intellij.platform.dartlsp.api.LspServerState.Running
+ import com.intellij.platform.dartlsp.api.LspServerState.ShutdownNormally
+ import com.intellij.platform.dartlsp.api.LspServerState.ShutdownUnexpectedly
+ import com.intellij.platform.dartlsp.api.LspServerSupportProvider
++import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
+ import com.intellij.platform.dartlsp.impl.connector.Lsp4jServerConnector
+ import com.intellij.platform.dartlsp.impl.connector.Lsp4jServerConnectorSocket
+ import com.intellij.platform.dartlsp.impl.connector.Lsp4jServerConnectorStdio
+ import com.intellij.platform.dartlsp.impl.connector.LspInitializationException
+ import com.intellij.platform.dartlsp.impl.documentSync.LspDocumentSyncManager
++import com.intellij.platform.dartlsp.impl.features.LspFeaturesRefreshing
+ import com.intellij.platform.dartlsp.impl.features.highlighting.DiagnosticAndQuickFixes
+ import com.intellij.platform.dartlsp.impl.features.highlighting.LspDocumentLink
+ import com.intellij.platform.dartlsp.impl.features.highlighting.LspHighlightingApplier
+@@ -101,7 +103,7 @@ class LspServerImpl internal constructor(
+   internal val documentSyncManager = LspDocumentSyncManager(this)
+   internal val watchedFiles = LspWatchedFiles(this)
+   private val unsupportedFilePaths: MutableSet<String> = Collections.synchronizedSet(HashSet())
+-  private val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)
++  internal val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)
+
+   private lateinit var lsp4jServerConnector: Lsp4jServerConnector
+   private val connectorLock = Any()
+@@ -214,6 +216,11 @@ class LspServerImpl internal constructor(
+     highlightingCacheRegistry.publishDiagnosticsCache.diagnosticsReceived(params)
+   }
+
++  internal fun fileClosed(file: VirtualFile) {
++    highlightingCacheRegistry.fileClosed(file)
++    eventBroadcaster.fileClosed(this, file)
++  }
++
+   internal fun fileEdited(file: VirtualFile, e: DocumentEvent) {
+     highlightingCacheRegistry.fileEdited(file, e)
+     eventBroadcaster.fileEdited(this, file)
+@@ -336,8 +343,12 @@ class LspServerImpl internal constructor(
+       // Dart patch (IJPL-265559): skip UI refreshes when stopping for a disposed project;
+       // matches upstream LspClientImpl.ensureServerStopped and can be dropped on the next sync.
+       if (!project.isDisposed) {
++        val inheritanceMarkersEnabled = descriptor.lspCustomization.inheritanceMarkersCustomizer is LspInheritanceMarkersSupport
+         forEachOpenedFile { file ->
+           LspHighlightingApplier.getInstance(project).scheduleHighlightingRefresh(file)
++          if (inheritanceMarkersEnabled) {
++            LspFeaturesRefreshing.restartDaemonForFile(project, file)
++          }
+         }
+       }
+       documentSyncManager.clearOpenedFiles()
+diff --git a/src/com/intellij/platform/dartlsp/impl/LspServerNotificationsHandlerImpl.kt b/src/com/intellij/platform/dartlsp/impl/LspServerNotificationsHandlerImpl.kt
+index f42b1d7..2c468ff 100644
+--- a/src/com/intellij/platform/dartlsp/impl/LspServerNotificationsHandlerImpl.kt
++++ b/src/com/intellij/platform/dartlsp/impl/LspServerNotificationsHandlerImpl.kt
+@@ -20,6 +20,7 @@ import com.intellij.openapi.util.NlsSafe
+ import com.intellij.openapi.vfs.VirtualFile
+ import com.intellij.platform.dartlsp.api.LspBundle
+ import com.intellij.platform.dartlsp.api.LspServerNotificationsHandler
++import com.intellij.platform.dartlsp.impl.features.LspFeaturesRefreshing
+ import com.intellij.platform.dartlsp.impl.util.LspWorkspaceEditApplier
+ import com.intellij.platform.dartlsp.util.getOffsetInDocument
+ import com.intellij.platform.ide.progress.withBackgroundProgress
+@@ -143,6 +144,12 @@ internal class LspServerNotificationsHandlerImpl(private val lspServer: LspServe
+       it == LspDynamicCapabilities.codeLens.first
+     }
+
++    val needsInheritanceMarkersRefresh = registeredCapabilities.any {
++      it == LspDynamicCapabilities.documentSymbol.first ||
++      it == LspDynamicCapabilities.prepareTypeHierarchy.first ||
++      it == LspDynamicCapabilities.implementation.first
++    }
++
+     if (needsInlayHintRefresh) {
+       // Also calls `DaemonCodeAnalyzer.restart` internally
+       LspServerManagerImpl.refreshInlayHints(lspServer.project)
+@@ -152,6 +159,13 @@ internal class LspServerNotificationsHandlerImpl(private val lspServer: LspServe
+       LspServerManagerImpl.refreshCodeLenses(lspServer.project)
+     }
+
++    if (needsInheritanceMarkersRefresh) {
++      lspServer.forEachOpenedFile {
++        lspServer.highlightingCacheRegistry.inheritanceMarkersCache.forceFullRepull(it)
++        LspFeaturesRefreshing.restartDaemonForFile(lspServer.project, it)
++      }
++    }
++
+     if (needsFoldingUpdate) {
+       for (fileEditor in FileEditorManager.getInstance(lspServer.project).getAllEditors()) {
+         if (fileEditor is TextEditor) {
+diff --git a/src/com/intellij/platform/dartlsp/impl/documentSync/LspDocumentSyncManager.kt b/src/com/intellij/platform/dartlsp/impl/documentSync/LspDocumentSyncManager.kt
+index 1d5ed2e..56ea479 100644
+--- a/src/com/intellij/platform/dartlsp/impl/documentSync/LspDocumentSyncManager.kt
++++ b/src/com/intellij/platform/dartlsp/impl/documentSync/LspDocumentSyncManager.kt
+@@ -64,6 +64,7 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
+       server.documentMapping.getAdapterForFile(file).sendDidOpen(server, file, document)
+
+       server.notifyFileOpened(file)
++      server.highlightingCacheRegistry.inheritanceMarkersCache.schedulePull(file)
+       application.messageBus.syncPublisher(BreadcrumbsXmlWrapper.FORCE_RELOAD_BREADCRUMBS).run()
+     }
+     else {
+@@ -77,6 +78,7 @@ internal class LspDocumentSyncManager(private val server: LspServerImpl) {
+       server.logError("close() cannot be called for files that haven't been opened. Ignoring: $file")
+       return
+     }
++    server.fileClosed(file)
+
+     val document = FileDocumentManager.getInstance().getDocument(file)
+     if (document == null) {
+diff --git a/src/com/intellij/platform/dartlsp/impl/features/LspFeaturesRefreshing.kt b/src/com/intellij/platform/dartlsp/impl/features/LspFeaturesRefreshing.kt
+new file mode 100644
+index 0000000..8e7a740
+--- /dev/null
++++ b/src/com/intellij/platform/dartlsp/impl/features/LspFeaturesRefreshing.kt
+@@ -0,0 +1,22 @@
++// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
++package com.intellij.platform.dartlsp.impl.features
++
++import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
++import com.intellij.openapi.application.runInEdt
++import com.intellij.openapi.project.Project
++import com.intellij.openapi.vfs.VirtualFile
++import com.intellij.psi.PsiManager
++
++internal object LspFeaturesRefreshing {
++  /**
++   * Restarts the daemon for the file, so the next pass reads the fresh LSP cache snapshot.
++   * The line marker, code lens and folding passes read these caches.
++   */
++  internal fun restartDaemonForFile(project: Project, file: VirtualFile) {
++    runInEdt {
++      if (project.isDisposed) return@runInEdt
++      val psiFile = PsiManager.getInstance(project).findFile(file) ?: return@runInEdt
++      DaemonCodeAnalyzer.getInstance(project).restart(psiFile)
++    }
++  }
++}
+diff --git a/src/com/intellij/platform/dartlsp/impl/features/documentSymbol/converters.kt b/src/com/intellij/platform/dartlsp/impl/features/documentSymbol/converters.kt
+index 992fd0d..a052509 100644
+--- a/src/com/intellij/platform/dartlsp/impl/features/documentSymbol/converters.kt
++++ b/src/com/intellij/platform/dartlsp/impl/features/documentSymbol/converters.kt
+@@ -4,6 +4,18 @@ import org.eclipse.lsp4j.DocumentSymbol
+ import org.eclipse.lsp4j.Position
+ import org.eclipse.lsp4j.Range
+ import org.eclipse.lsp4j.SymbolInformation
++import org.eclipse.lsp4j.jsonrpc.messages.Either
++
++/**
++ * Normalizes a `textDocument/documentSymbol` response to a [DocumentSymbol] tree.
++ *
++ * lsp4j merges the two response shapes into one list type.
++ * VSCode declares `DocumentSymbol[] | SymbolInformation[]`,
++ * but lsp4j declares `(DocumentSymbol | SymbolInformation)[]`.
++ */
++internal fun List<Either<SymbolInformation, DocumentSymbol>>.toDocumentSymbols(): List<DocumentSymbol> =
++  if (firstOrNull()?.isLeft == true) toDocumentSymbolTree(mapNotNull { it.left })
++  else mapNotNull { it.right }
+
+ @Suppress("DEPRECATION")
+ internal fun symbolInformationToDocumentSymbol(info: SymbolInformation): DocumentSymbol {
+@@ -62,6 +74,11 @@ private fun comparePositions(a: Position, b: Position): Int {
+   return if (lineDiff != 0) lineDiff else a.character - b.character
+ }
+
++internal fun containsPosition(range: Range, position: Position): Boolean {
++  return comparePositions(range.start, position) <= 0 &&
++         comparePositions(position, range.end) <= 0
++}
++
+ private fun containsRange(outer: Range, inner: Range): Boolean {
+   return comparePositions(outer.start, inner.start) <= 0 &&
+          comparePositions(outer.end, inner.end) >= 0
+diff --git a/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspHighlightingCacheRegistry.kt b/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspHighlightingCacheRegistry.kt
+index f871df6..3015fee 100644
+--- a/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspHighlightingCacheRegistry.kt
++++ b/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspHighlightingCacheRegistry.kt
+@@ -5,6 +5,7 @@ import com.intellij.openapi.editor.event.DocumentEvent
+ import com.intellij.openapi.fileEditor.FileDocumentManager
+ import com.intellij.openapi.vfs.VirtualFile
+ import com.intellij.platform.dartlsp.impl.LspServerImpl
++import com.intellij.platform.dartlsp.impl.cache.LspCache
+ import com.intellij.platform.dartlsp.impl.features.codeLens.LspCodeLensCache
+ import com.intellij.platform.dartlsp.impl.features.folding.LspFoldingRangeCache
+ import com.intellij.platform.dartlsp.impl.features.highlighting.DiagnosticAndQuickFixes
+@@ -15,12 +16,13 @@ import com.intellij.platform.dartlsp.impl.features.highlighting.LspSemanticToken
+ import com.intellij.platform.dartlsp.impl.features.highlighting.copyDiagnosticWithRange
+ import com.intellij.platform.dartlsp.impl.features.inlayHint.LspInlayHintsCache
+ import com.intellij.platform.dartlsp.impl.features.inlayHintColor.LspDocumentColorCache
++import com.intellij.platform.dartlsp.impl.features.lineMarkers.LspInheritanceMarkersCache
+ import com.intellij.platform.dartlsp.util.getLsp4jRange
+ import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
+ import org.eclipse.lsp4j.Diagnostic
+
+ internal class LspHighlightingCacheRegistry(private val lspServer: LspServerImpl) {
+-  private val allCaches = mutableListOf<LspHighlightingCache<*>>()
++  private val allCaches = mutableListOf<LspCache>()
+
+   internal val publishDiagnosticsCache = register(LspPublishDiagnosticsCache(lspServer))
+   internal val pullDiagnosticsCache = register(LspPullDiagnosticsCache(lspServer))
+@@ -31,8 +33,9 @@ internal class LspHighlightingCacheRegistry(private val lspServer: LspServerImpl
+   internal val documentColorCache = register(LspDocumentColorCache(lspServer))
+   internal val foldingRangeCache = register(LspFoldingRangeCache(lspServer))
+   internal val codeLensCache = register(LspCodeLensCache(lspServer))
++  internal val inheritanceMarkersCache = register(LspInheritanceMarkersCache(lspServer))
+
+-  private fun <T : LspHighlightingCache<*>> register(cache: T): T {
++  private fun <T : LspCache> register(cache: T): T {
+     allCaches.add(cache)
+     return cache
+   }
+@@ -45,6 +48,22 @@ internal class LspHighlightingCacheRegistry(private val lspServer: LspServerImpl
+     allCaches.forEach { it.clearCache() }
+   }
+
++  /**
++   * Forgets every result the IDE pulled for [file] once the client has closed it, so a reopened file is pulled again.
++   * Pushed diagnostics are left alone: the server owns those and clears them itself.
++   */
++  internal fun fileClosed(file: VirtualFile) {
++    allCaches.forEach { if (it.supportsPull) it.fileClosed(file) }
++  }
++
++  /**
++   * Marks every result the IDE pulled for [file] stale, so the next read re-requests it while the current results
++   * stay on screen. Pushed diagnostics are left alone: the server resends those itself.
++   */
++  internal fun invalidatePulledResults(file: VirtualFile) {
++    allCaches.forEach { if (it.supportsPull) it.forceFullRepull(file) }
++  }
++
+   /**
+    * The quick fixes in the returned list are special wrappers that may or may not possess a real
+    * [LspIntentionAction][com.intellij.platform.dartlsp.api.customization.LspIntentionAction] object at this moment,
+diff --git a/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspPullHighlightingCache.kt b/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspPullHighlightingCache.kt
+new file mode 100644
+index 0000000..1a79b3d
+--- /dev/null
++++ b/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspPullHighlightingCache.kt
+@@ -0,0 +1,375 @@
++package com.intellij.platform.dartlsp.impl.features.highlightingCommon
++
++import com.intellij.openapi.application.readAction
++import com.intellij.openapi.diagnostic.thisLogger
++import com.intellij.openapi.editor.Document
++import com.intellij.openapi.editor.event.DocumentEvent
++import com.intellij.openapi.fileEditor.FileDocumentManager
++import com.intellij.openapi.project.Project
++import com.intellij.openapi.vfs.VirtualFile
++import com.intellij.platform.dartlsp.impl.LspCoroutineScopeService
++import com.intellij.platform.dartlsp.impl.cache.LspCache
++import com.intellij.platform.dartlsp.util.getRangeInDocument
++import com.intellij.util.concurrency.annotations.RequiresBackgroundThread
++import com.intellij.util.concurrency.annotations.RequiresReadLock
++import com.intellij.util.containers.MultiMap
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.job
++import kotlinx.coroutines.launch
++import org.eclipse.lsp4j.Range
++import org.jetbrains.annotations.TestOnly
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.milliseconds
++
++/**
++ * Helps to keep reasonable highlighting ranges for edited files until updated info arrives from the server.
++ *
++ * Staleness is per document. The snapshot stores the `Document.modificationStamp` that the request was
++ * sent for. [getHighlightings] re-requests only when the current stamp differs, and a response is
++ * accepted only when the stamp still matches. A change in another file does not touch this file's
++ * cache: the server learns about that change from its own `didChange` notification, and a server-side
++ * cross-file effect arrives as a server-forced refresh, which [invalidate] turns into a re-request.
++ */
++internal abstract class LspPullHighlightingCache<T>(protected val project: Project) : LspCache {
++  private val fileToCachedHighlightingsSnapshot: MutableMap<VirtualFile, CachedHighlightingsSnapshot<T>> = mutableMapOf()
++  private val fileToPendingEdits: MultiMap<VirtualFile, PendingEdit> = MultiMap()
++  private val fileToStampWhenRequestSent: MutableMap<VirtualFile, Long> = mutableMapOf()
++  private val fileToInFlightRequest: MutableMap<VirtualFile, Job> = mutableMapOf()
++
++  /**
++   * How long the requested document must stay stable before a pull is sent.
++   * Rapid consecutive edits then converge on one final stamp, and the dedup guard in
++   * [scheduleHighlightingsUpdate] collapses the triggers into a single server request.
++   * Without the delay, an edit burst produces a send, an immediate `$/cancelRequest`, and a re-send.
++   *
++   * The first pull for a file (nothing cached, nothing in flight) skips the delay,
++   * so the file-open latency is unaffected.
++   */
++  protected open val quiescenceDelay: Duration get() = LOW_PRIORITY_QUIESCENCE_DELAY
++
++  /** Whether this cache requests data from the server. `false` for a cache fed by server notifications. */
++  internal open val supportsPull: Boolean get() = true
++
++  @RequiresReadLock(generateAssertion = false /* IJPL-115548 */)
++  abstract fun isSupportedForFile(file: VirtualFile): Boolean
++
++  @RequiresBackgroundThread(generateAssertion = false /* IJPL-115548 */)
++  @RequiresReadLock(generateAssertion = false /* IJPL-115548 */)
++  internal fun getHighlightings(file: VirtualFile): List<LspCachedHighlighting<T>> {
++    if (!isSupportedForFile(file)) return emptyList()
++
++    synchronized(this) {
++      val highlightingsSnapshot = fileToCachedHighlightingsSnapshot[file]
++
++      val docModStamp = FileDocumentManager.getInstance().getCachedDocument(file)?.modificationStamp
++      if (supportsPull && docModStamp != null && highlightingsSnapshot?.docModStamp != docModStamp) {
++        scheduleHighlightingsUpdate(file)
++      }
++
++      if (highlightingsSnapshot == null || highlightingsSnapshot.cachedHighlightings.isEmpty()) {
++        return emptyList()
++      }
++
++      val updatedHighlightings = applyPendingEdits(file, highlightingsSnapshot.cachedHighlightings)
++
++      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(highlightingsSnapshot.docModStamp, updatedHighlightings)
++      fileToPendingEdits.remove(file)
++
++      return updatedHighlightings
++    }
++  }
++
++  /**
++   * Pulls the results of [file] unless the cache has them for the current document, for a feature whose editor pass
++   * may not ask the cache again. The response goes through [onResponseReceived], like the response of a pass.
++   */
++  @RequiresReadLock(generateAssertion = false /* IJPL-115548 */)
++  internal fun schedulePull(file: VirtualFile) {
++    // Most features of most clients are off, and they don't need the coroutine
++    if (!isSupportedForFile(file)) return
++    LspCoroutineScopeService.getInstance(project).cs.launch {
++      readAction { getHighlightings(file) }
++    }
++  }
++
++  private fun scheduleHighlightingsUpdate(file: VirtualFile) {
++    LspCoroutineScopeService.getInstance(project).cs.launch {
++      val docModStamp = settleRequestStamp(file) ?: return@launch // no document => nothing to highlight
++
++      val job = coroutineContext.job
++      synchronized(this@LspPullHighlightingCache) {
++        if (fileToCachedHighlightingsSnapshot[file]?.docModStamp == docModStamp) {
++          return@launch // a response for the same document version has been applied while this trigger was settling
++        }
++        if (fileToStampWhenRequestSent.put(file, docModStamp) == docModStamp) {
++          // A request for this document version has been already sent, and its response stays
++          // acceptable, because acceptance is gated by the document stamp. The daemon restarts on
++          // every PSI tick, so this dedup also keeps the running request alive across a change in
++          // another file. A server-forced refresh does not take this path: [invalidate] drops the
++          // stamp and cancels the request.
++          return@launch
++        }
++        // The previous in-flight request was sent for another document version: cancel it, so the server
++        // stops working on it ($/cancelRequest), and its late response does not queue this request behind it.
++        fileToInFlightRequest.put(file, job)?.cancel()
++      }
++
++      try {
++        when (val result = sendRequest(file)) {
++          is LspPullResult.Full -> responseReceived(file, docModStamp, result)
++          is LspPullResult.Unchanged -> markSnapshotFresh(file, docModStamp, result)
++          is LspPullResult.Failed -> {}
++        }
++      }
++      catch (e: CancellationException) {
++        throw e
++      }
++      catch (e: Exception) {
++        thisLogger().warn("LSP highlighting request failed for ${file.name}", e)
++      }
++      finally {
++        synchronized(this@LspPullHighlightingCache) {
++          if (fileToInFlightRequest[file] === job) {
++            // Still the current request for the file: release the slot and the dedup guard,
++            // so the next getHighlightings() call can re-request.
++            // When a newer request took over - possibly with the same document stamp after a forced
++            // refresh - both entries belong to it, so leave them alone.
++            fileToInFlightRequest.remove(file)
++            fileToStampWhenRequestSent.remove(file, docModStamp)
++          }
++        }
++      }
++    }
++  }
++
++  /**
++   * Reads this document's modification stamp and, except for the first pull, waits until the document
++   * is stable across one full [quiescenceDelay].
++   */
++  private suspend fun settleRequestStamp(file: VirtualFile): Long? {
++    var stamp = readDocModStamp(file) ?: return null
++
++    // The override is null in production; only tests set it.
++    @Suppress("TestOnlyProblems")
++    val quiescence = quiescenceDelayOverride ?: quiescenceDelay
++    if (quiescence > Duration.ZERO && !isFirstPullFor(file)) {
++      while (true) {
++        val previousStamp = stamp
++        delay(quiescence)
++        stamp = readDocModStamp(file) ?: return null
++        if (stamp == previousStamp) break
++      }
++    }
++    return stamp
++  }
++
++  private suspend fun readDocModStamp(file: VirtualFile): Long? = readAction {
++    FileDocumentManager.getInstance().getDocument(file)?.modificationStamp
++  }
++
++  private fun isFirstPullFor(file: VirtualFile): Boolean = synchronized(this) {
++    fileToCachedHighlightingsSnapshot[file] == null && fileToInFlightRequest[file] == null
++  }
++
++  protected abstract suspend fun sendRequest(file: VirtualFile): LspPullResult<T>
++
++  /**
++   * @param docModStamp the document stamp captured at the moment of sending the request to the server
++   */
++  private suspend fun responseReceived(file: VirtualFile, docModStamp: Long, result: LspPullResult.Full<T>) {
++    val highlightings = readAction {
++      val document = FileDocumentManager.getInstance().getDocument(file) ?: return@readAction null
++      if (document.modificationStamp != docModStamp) {
++        // This document changed while the request was in flight, so the response ranges are stale.
++        scheduleHighlightingsUpdate(file)
++        return@readAction null
++      }
++      buildHighlightings(document, result.items)
++    }
++    if (highlightings == null) return
++
++    // A forced refresh may have cancelled this request after the last suspension point.
++    currentCoroutineContext().ensureActive()
++    applyServerHighlightings(file, docModStamp, highlightings, result.onAccepted)
++    onResponseReceived(file)
++  }
++
++  /**
++   * The server confirmed that the cached results are still valid (see [LspPullResult.Unchanged]).
++   * Refreshes the snapshot's mod count, so the cache counts as fresh. Keeps the contents and the pending edits.
++   */
++  private suspend fun markSnapshotFresh(file: VirtualFile, docModStamp: Long, result: LspPullResult.Unchanged) {
++    val docUnchanged = readAction {
++      FileDocumentManager.getInstance().getDocument(file)?.modificationStamp == docModStamp
++    }
++    if (!docUnchanged) {
++      // Same acceptance rule as for a full response.
++      scheduleHighlightingsUpdate(file)
++      return
++    }
++
++    // A forced refresh may have cancelled this request after the last suspension point.
++    currentCoroutineContext().ensureActive()
++    synchronized(this) {
++      // An "unchanged" report without a cached snapshot cannot be trusted. Treat it as a failure.
++      val snapshot = fileToCachedHighlightingsSnapshot[file] ?: return
++      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(docModStamp, snapshot.cachedHighlightings)
++      // Keep fileToPendingEdits: the kept highlightings still need the pending-edit adjustment.
++      fileToStampWhenRequestSent.remove(file, docModStamp)
++      result.onAccepted?.invoke()
++    }
++    onResponseReceived(file)
++  }
++
++  protected fun buildHighlightings(document: Document, infosFromServer: List<Pair<Range, T>>): List<LspCachedHighlighting<T>> {
++    val result = ArrayList<LspCachedHighlighting<T>>(infosFromServer.size)
++    for (infoFromServer in infosFromServer) {
++      val textRange = getRangeInDocument(document, infoFromServer.first) ?: continue
++      result.add(LspCachedHighlighting(textRange, infoFromServer.second))
++    }
++    return result
++  }
++
++  /**
++   * Commits a snapshot for the document version [docModStamp]. The caller checks acceptance first.
++   */
++  protected fun applyServerHighlightings(
++    file: VirtualFile,
++    docModStamp: Long,
++    highlightings: List<LspCachedHighlighting<T>>,
++    onAccepted: (() -> Unit)? = null,
++  ) {
++    synchronized(this) {
++      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(docModStamp, highlightings)
++      fileToPendingEdits.remove(file)
++      if (fileToStampWhenRequestSent[file] == docModStamp) {
++        fileToStampWhenRequestSent.remove(file)
++      }
++      onAccepted?.invoke()
++    }
++  }
++
++  /**
++   * Called when the cache has been updated with just received information from the server.
++   * Implementations may want, for example, to restart code highlighting.
++   */
++  protected abstract suspend fun onResponseReceived(file: VirtualFile)
++
++  /**
++   * Records the edit for the range adjustment of the cached results, and marks the snapshot stale.
++   * An undo restores the old `Document.modificationStamp`, so without the mark a snapshot of that stamp would look fresh,
++   * though the server has seen the edits in between.
++   */
++  internal fun fileEdited(file: VirtualFile, e: DocumentEvent) = synchronized(this) {
++    val snapshot = fileToCachedHighlightingsSnapshot[file] ?: return@synchronized
++    if (snapshot.cachedHighlightings.isNotEmpty()) {
++      fileToPendingEdits.putValue(file, PendingEdit(e.offset, e.oldLength, e.newLength))
++    }
++    if (snapshot.docModStamp != STALE_DOC_MOD_STAMP) {
++      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(STALE_DOC_MOD_STAMP, snapshot.cachedHighlightings)
++    }
++  }
++
++  private fun applyPendingEdits(
++    file: VirtualFile,
++    highlightings: List<LspCachedHighlighting<T>>,
++  ): List<LspCachedHighlighting<T>> {
++    val edits = fileToPendingEdits[file]
++    return applyPendingEdits(highlightings, edits)
++  }
++
++  override fun clearCache() = synchronized(this) {
++    fileToCachedHighlightingsSnapshot.clear()
++    fileToPendingEdits.clear()
++    fileToStampWhenRequestSent.clear()
++    fileToInFlightRequest.values.forEach { it.cancel() }
++    fileToInFlightRequest.clear()
++    clearAdditionalCache()
++  }
++
++  protected open fun clearAdditionalCache() {}
++
++  /**
++   * Drops everything cached for [file] and cancels its running request. Called once the client has closed the file.
++   * A reopened file keeps its document stamp, so the old results would look fresh,
++   * while the server may answer differently by then, for example after a change in another file.
++   */
++  internal fun fileClosed(file: VirtualFile) = synchronized(this) {
++    fileToCachedHighlightingsSnapshot.remove(file)
++    fileToPendingEdits.remove(file)
++    fileToStampWhenRequestSent.remove(file)
++    fileToInFlightRequest.remove(file)?.cancel()
++    clearAdditionalCache(file)
++  }
++
++  protected open fun clearAdditionalCache(file: VirtualFile) {}
++
++  /**
++   * Marks [file] stale like [invalidate]. It also forgets the per-file protocol state that would let the server
++   * answer "unchanged", a stored result id for example, because what changed is the answer itself.
++   */
++  internal open fun forceFullRepull(file: VirtualFile) {
++    invalidate(file)
++  }
++
++  /**
++   * Marks the cached results for [file] stale so the next [getHighlightings] re-requests them from the server, while
++   * keeping the current results in place until the fresh ones arrive.
++   *
++   * Used for server-forced refreshes (e.g. `workspace/inlayHint/refresh`), where results change without a document edit
++   * and the
++   * [docModStamp][CachedHighlightingsSnapshot.docModStamp] staleness check would otherwise consider the cache fresh.
++   * Unlike [clearCache], reactive consumers keep showing the previous results (no flicker); the refreshed results flow
++   * in through the usual [onResponseReceived] path.
++   */
++  internal fun invalidate(file: VirtualFile) {
++    synchronized(this) {
++      // An in-flight request predates the refresh. Cancel it and drop the dedup guard,
++      // so the forced request is actually sent, and the stale response cannot mark the snapshot fresh
++      // (that would dedup the forced request away).
++      fileToInFlightRequest.remove(file)?.cancel()
++      fileToStampWhenRequestSent.remove(file)
++      val snapshot = fileToCachedHighlightingsSnapshot[file] ?: return
++      // STALE_DOC_MOD_STAMP never equals a real document stamp, so getHighlightings always re-requests.
++      fileToCachedHighlightingsSnapshot[file] = CachedHighlightingsSnapshot(STALE_DOC_MOD_STAMP, snapshot.cachedHighlightings)
++    }
++  }
++
++
++  private class CachedHighlightingsSnapshot<T>(
++    /** the `Document.modificationStamp` the snapshot was built for; [STALE_DOC_MOD_STAMP] marks a forced refresh */
++    val docModStamp: Long,
++    val cachedHighlightings: List<LspCachedHighlighting<T>>,
++  )
++
++  companion object {
++    private const val STALE_DOC_MOD_STAMP: Long = -1L
++
++    /**
++     * Diagnostics are what the user waits for, so their debounce is shorter than [LOW_PRIORITY_QUIESCENCE_DELAY].
++     * The delay must still absorb the typing cadence. A fluent typist produces a keystroke every 100-200 ms,
++     * so a shorter delay starts a pull at almost every keystroke and cancels it at the next one.
++     * With 250 ms the pull starts at a natural pause, for example at a word boundary.
++     */
++    val DIAGNOSTICS_QUIESCENCE_DELAY: Duration = 250.milliseconds
++
++    /**
++     * Semantic tokens, document links, folding, code lens, inlay hints, and colors are cosmetic while
++     * the user types. Hold them back until the document settles, so the server can serve `didChange`,
++     * completion, and diagnostics first.
++     */
++    val LOW_PRIORITY_QUIESCENCE_DELAY: Duration = 300.milliseconds
++
++    /**
++     * Widens or disables the quiescence window in tests, where the production values are too
++     * timing-sensitive to assert against.
++     */
++    @set:TestOnly
++    @Volatile
++    var quiescenceDelayOverride: Duration? = null
++  }
++}
+diff --git a/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspPullResult.kt b/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspPullResult.kt
+new file mode 100644
+index 0000000..2458619
+--- /dev/null
++++ b/src/com/intellij/platform/dartlsp/impl/features/highlightingCommon/LspPullResult.kt
+@@ -0,0 +1,28 @@
++package com.intellij.platform.dartlsp.impl.features.highlightingCommon
++
++import org.eclipse.lsp4j.Range
++
++/**
++ * The outcome of one [LspHighlightingCache.sendRequest] round trip.
++ */
++internal sealed interface LspPullResult<out T> {
++  /**
++   * A full report from the server.
++   *
++   * @param onAccepted runs under the cache lock right after the snapshot is committed.
++   * Implementations persist per-request state there, for example the pull-diagnostics result ids.
++   */
++  class Full<T>(val items: List<Pair<Range, T>>, val onAccepted: (() -> Unit)? = null) : LspPullResult<T>
++
++  /**
++   * The server confirmed that the previously reported results are still valid.
++   * For example, a `RelatedUnchangedDocumentDiagnosticReport` for `textDocument/diagnostic`.
++   */
++  class Unchanged(val onAccepted: (() -> Unit)? = null) : LspPullResult<Nothing>
++
++  /**
++   * No usable response: the server is not running, responded with an error, or timed out.
++   * The cache keeps its previous state and re-requests on the next [LspHighlightingCache.getHighlightings] call.
++   */
++  object Failed : LspPullResult<Nothing>
++}
+diff --git a/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceLineMarkerProvider.kt b/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceLineMarkerProvider.kt
+new file mode 100644
+index 0000000..368a617
+--- /dev/null
++++ b/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceLineMarkerProvider.kt
+@@ -0,0 +1,156 @@
++// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
++package com.intellij.platform.dartlsp.impl.features.lineMarkers
++
++import com.intellij.codeInsight.daemon.GutterIconNavigationHandler
++import com.intellij.codeInsight.daemon.LineMarkerInfo
++import com.intellij.codeInsight.daemon.LineMarkerProviderDescriptor
++import com.intellij.codeInsight.daemon.NavigateAction
++import com.intellij.icons.AllIcons
++import com.intellij.injected.editor.VirtualFileWindow
++import com.intellij.openapi.actionSystem.IdeActions
++import com.intellij.openapi.application.EDT
++import com.intellij.openapi.application.readAction
++import com.intellij.openapi.editor.markup.GutterIconRenderer
++import com.intellij.openapi.fileEditor.FileDocumentManager
++import com.intellij.openapi.progress.ProgressManager
++import com.intellij.openapi.project.DumbAware
++import com.intellij.openapi.util.NlsContexts
++import com.intellij.openapi.util.TextRange
++import com.intellij.openapi.vfs.VirtualFile
++import com.intellij.platform.ide.progress.withBackgroundProgress
++import com.intellij.platform.dartlsp.api.LspBundle
++import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarker
++import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkerKind
++import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
++import com.intellij.platform.dartlsp.impl.LspServerImpl
++import com.intellij.platform.dartlsp.impl.LspServerManagerImpl
++import com.intellij.platform.dartlsp.impl.LspCoroutineScopeService
++import com.intellij.platform.dartlsp.impl.documentMapping
++import com.intellij.platform.dartlsp.util.navigateOrShowPopup
++import com.intellij.psi.PsiElement
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import org.eclipse.lsp4j.Location
++import java.awt.event.MouseEvent
++import javax.swing.Icon
++
++/**
++ * Shows the override/implement gutter icons for LSP-backed files.
++ *
++ * The provider only reads [LspInheritanceMarkersCache] snapshots.
++ * The cache pulls the data from the server asynchronously and restarts the daemon when a response arrives.
++ */
++internal class LspInheritanceLineMarkerProvider : LineMarkerProviderDescriptor(), DumbAware {
++  override fun getName(): String = LspBundle.message("lineMarkers.LspInheritanceLineMarkerProvider.name")
++
++  override fun getIcon(): Icon = AllIcons.Gutter.ImplementedMethod
++
++  override fun getLineMarkerInfo(element: PsiElement): LineMarkerInfo<*>? = null
++
++  override fun collectSlowLineMarkers(elements: List<PsiElement>, result: MutableCollection<in LineMarkerInfo<*>>) {
++    val psiFile = elements.firstOrNull()?.containingFile ?: return
++    val virtualFile = psiFile.virtualFile ?: return
++    if (virtualFile is VirtualFileWindow) return
++
++    // computed lazily: most files have no LSP client with this feature
++    var elementSet: Set<PsiElement>? = null
++
++    for (client in LspServerManagerImpl.getInstanceImpl(psiFile.project).getServersWithThisFileOpen(virtualFile)) {
++      if (client.descriptor.lspCustomization.inheritanceMarkersCustomizer !is LspInheritanceMarkersSupport) continue
++      for (cached in client.highlightingCacheRegistry.inheritanceMarkersCache.getHighlightings(virtualFile)) {
++        ProgressManager.checkCanceled()
++        val marker = cached.highlightingInfo
++
++        // A snapshot range can lag behind the document for a moment, and LineMarkerInfo rejects an out-of-file range.
++        val anchorRange = cached.textRange.intersection(psiFile.textRange) ?: continue
++        val anchor = psiFile.findElementAt(anchorRange.startOffset) ?: continue
++        val set = elementSet ?: elements.toHashSet().also { elementSet = it }
++        // The contract of collectSlowLineMarkers: create markers only for the passed elements.
++        if (anchor !in set) continue
++
++        result.add(createLineMarkerInfo(client, virtualFile, anchor, anchorRange, marker))
++      }
++    }
++  }
++
++  private fun createLineMarkerInfo(
++    lspClient: LspServerImpl,
++    file: VirtualFile,
++    anchor: PsiElement,
++    anchorRange: TextRange,
++    marker: LspInheritanceMarker,
++  ): LineMarkerInfo<PsiElement> {
++    val icon = when (marker.kind) {
++      LspInheritanceMarkerKind.IMPLEMENTED_METHOD, LspInheritanceMarkerKind.IMPLEMENTED_CLASS -> AllIcons.Gutter.ImplementedMethod
++      LspInheritanceMarkerKind.OVERRIDDEN_METHOD, LspInheritanceMarkerKind.SUBCLASSED_CLASS -> AllIcons.Gutter.OverridenMethod
++    }
++    val tooltip = tooltip(marker)
++    val info = LineMarkerInfo(
++      anchor,
++      anchorRange,
++      icon,
++      { tooltip },
++      LspInheritanceMarkerNavigationHandler(lspClient, file, anchorRange.startOffset, marker),
++      GutterIconRenderer.Alignment.RIGHT,
++      { tooltip },
++    )
++    return NavigateAction.setNavigateAction(info, tooltip, IdeActions.ACTION_GOTO_IMPLEMENTATION)
++  }
++
++  private fun tooltip(marker: LspInheritanceMarker): @NlsContexts.Tooltip String = when (marker.kind) {
++    LspInheritanceMarkerKind.IMPLEMENTED_METHOD, LspInheritanceMarkerKind.IMPLEMENTED_CLASS ->
++      LspBundle.message("lineMarkers.tooltip.has.implementations")
++    LspInheritanceMarkerKind.OVERRIDDEN_METHOD -> LspBundle.message("lineMarkers.tooltip.is.overridden")
++    LspInheritanceMarkerKind.SUBCLASSED_CLASS -> LspBundle.message("lineMarkers.tooltip.has.subtypes")
++  }
++}
++
++/**
++ * Re-requests the targets on click, so the popup shows the current state,
++ * and falls back to the targets cached at marker creation.
++ */
++internal class LspInheritanceMarkerNavigationHandler(
++  private val lspClient: LspServerImpl,
++  private val file: VirtualFile,
++  private val anchorStartOffset: Int,
++  private val marker: LspInheritanceMarker,
++) : GutterIconNavigationHandler<PsiElement> {
++
++  override fun navigate(e: MouseEvent?, elt: PsiElement?) {
++    val project = lspClient.project
++    val title = popupTitle(marker)
++    LspCoroutineScopeService.getInstance(project).cs.launch {
++      val locations = withBackgroundProgress(project, title) {
++        freshTargets() ?: marker.targets
++      }
++      withContext(Dispatchers.EDT) {
++        navigateOrShowPopup(lspClient, locations, title, e)
++      }
++    }
++  }
++
++  private suspend fun freshTargets(): List<Location>? {
++    val docPos = readAction {
++      val document = FileDocumentManager.getInstance().getDocument(file) ?: return@readAction null
++      lspClient.documentMapping.getDocumentPosition(file, document, anchorStartOffset)
++    } ?: return null
++
++    val targets = when (marker.kind) {
++      LspInheritanceMarkerKind.IMPLEMENTED_METHOD, LspInheritanceMarkerKind.OVERRIDDEN_METHOD ->
++        lspClient.requestImplementationTargets(docPos.document, docPos.position)
++      LspInheritanceMarkerKind.IMPLEMENTED_CLASS, LspInheritanceMarkerKind.SUBCLASSED_CLASS ->
++        lspClient.requestSubtypeTargets(docPos.document, docPos.position)
++    } ?: return null
++
++    val hostAnchorStart = docPos.document.toHostPosition(docPos.position)
++    return lspClient.mapTargetsToHost(docPos.document, hostAnchorStart, targets).takeIf { it.isNotEmpty() }
++  }
++
++  private fun popupTitle(marker: LspInheritanceMarker): @NlsContexts.PopupTitle String = when (marker.kind) {
++    LspInheritanceMarkerKind.IMPLEMENTED_METHOD, LspInheritanceMarkerKind.IMPLEMENTED_CLASS ->
++      LspBundle.message("lineMarkers.popup.title.implementations", marker.symbolName)
++    LspInheritanceMarkerKind.OVERRIDDEN_METHOD -> LspBundle.message("lineMarkers.popup.title.overrides", marker.symbolName)
++    LspInheritanceMarkerKind.SUBCLASSED_CLASS -> LspBundle.message("lineMarkers.popup.title.subtypes", marker.symbolName)
++  }
++}
+diff --git a/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceMarkersCache.kt b/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceMarkersCache.kt
+new file mode 100644
+index 0000000..4bdecb3
+--- /dev/null
++++ b/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceMarkersCache.kt
+@@ -0,0 +1,255 @@
++// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
++package com.intellij.platform.dartlsp.impl.features.lineMarkers
++
++import com.intellij.openapi.diagnostic.thisLogger
++import com.intellij.openapi.util.registry.Registry
++import com.intellij.openapi.vfs.VirtualFile
++import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarker
++import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkerKind
++import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
++import com.intellij.platform.dartlsp.api.customization.LspTypeHierarchySupport
++import com.intellij.platform.dartlsp.impl.LspServerImpl
++import com.intellij.platform.dartlsp.impl.LspDocument
++import com.intellij.platform.dartlsp.impl.aggregateToPullResult
++import com.intellij.platform.dartlsp.impl.features.LspFeaturesRefreshing
++import com.intellij.platform.dartlsp.impl.features.documentSymbol.toDocumentSymbols
++import com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspPullHighlightingCache
++import com.intellij.platform.dartlsp.impl.features.highlightingCommon.LspPullResult
++import com.intellij.platform.dartlsp.impl.features.navigation.isGotoImplementationEnabledFor
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Deferred
++import kotlinx.coroutines.async
++import kotlinx.coroutines.awaitAll
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withPermit
++import org.eclipse.lsp4j.DocumentSymbol
++import org.eclipse.lsp4j.DocumentSymbolParams
++import org.eclipse.lsp4j.Location
++import org.eclipse.lsp4j.Range
++import org.eclipse.lsp4j.SymbolKind
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.milliseconds
++
++/**
++ * Pulls the inheritance markers for a file.
++ *
++ * Traffic gates keep the per-symbol request count low:
++ * - An interface member is queried always. It is where a marker is the most likely.
++ * - A class method is queried only after `typeHierarchy/subtypes` confirmed that the class has subtypes,
++ *   because the method's overriders can live only in the subtypes.
++ * - A top-level function, and a method of any other container, are not queried.
++ */
++internal class LspInheritanceMarkersCache(
++  private val lspClient: LspServerImpl,
++) : LspPullHighlightingCache<LspInheritanceMarker>(lspClient.project) {
++
++  private val capLoggedFiles = mutableSetOf<VirtualFile>()
++
++  /**
++   * One pull costs one `documentSymbol` request plus one request per queried symbol,
++   * so the delay is longer than [LOW_PRIORITY_QUIESCENCE_DELAY].
++   */
++  override val quiescenceDelay: Duration
++    get() = Registry.intValue("dart.lsp.inheritance.markers.quiescence.ms", 1000).milliseconds
++
++  override fun isSupportedForFile(file: VirtualFile): Boolean {
++    val customizer = lspClient.descriptor.lspCustomization.inheritanceMarkersCustomizer
++    return customizer is LspInheritanceMarkersSupport &&
++           customizer.shouldAskServerForMarkers(file) &&
++           lspClient.supportsDocumentSymbol(file) &&
++           (implementationRequestsAllowed(file) || typeHierarchyRequestsAllowed(file))
++  }
++
++  /**
++   * The per-symbol requests respect the customizers that gate the same requests for the other features.
++   */
++  private fun implementationRequestsAllowed(file: VirtualFile): Boolean =
++    lspClient.isGotoImplementationEnabledFor(file)
++
++  private fun typeHierarchyRequestsAllowed(file: VirtualFile): Boolean {
++    val customizer = lspClient.descriptor.lspCustomization.typeHierarchyCustomizer
++    return customizer is LspTypeHierarchySupport &&
++           lspClient.supportsTypeHierarchy(file) &&
++           customizer.shouldAskServerForTypeHierarchy(file)
++  }
++
++  override suspend fun sendRequest(file: VirtualFile): LspPullResult<LspInheritanceMarker> {
++    val customizer = lspClient.descriptor.lspCustomization.inheritanceMarkersCustomizer as? LspInheritanceMarkersSupport
++                     ?: return LspPullResult.Failed
++    val implementationAllowed = implementationRequestsAllowed(file)
++    val typeHierarchyAllowed = typeHierarchyRequestsAllowed(file)
++
++    val perDocument = lspClient.documentMapping.forEachDocumentInFile(file) { lspDocument ->
++      val params = DocumentSymbolParams(lspDocument.id)
++      val response = lspClient.sendRequest { it.textDocumentService.documentSymbol(params) }
++                     ?: return@forEachDocumentInFile null
++
++      val scope = selectSymbols(customizer, response.toDocumentSymbols(), implementationAllowed, typeHierarchyAllowed)
++      val candidateCount = scope.interfaceMembers.size + scope.containers.size + scope.classMembers.size
++      if (candidateCount > Registry.intValue("dart.lsp.inheritance.markers.max.symbols", 200)) {
++        logCapSkip(file, candidateCount)
++        return@forEachDocumentInFile emptyList()
++      }
++
++      computeMarkers(lspDocument, scope)
++    }
++    return perDocument.aggregateToPullResult()
++  }
++
++  private fun selectSymbols(
++    customizer: LspInheritanceMarkersSupport,
++    roots: List<DocumentSymbol>,
++    implementationAllowed: Boolean,
++    typeHierarchyAllowed: Boolean,
++  ): SymbolScope {
++    val allSymbols = flattenWithParent(roots)
++    val interfaceMembers = if (implementationAllowed) {
++      allSymbols.filter { it.parent?.kind == SymbolKind.Interface && customizer.isMethodLikeSymbol(it.symbol.kind) }
++    }
++    else emptyList()
++    val containers = if (typeHierarchyAllowed) {
++      allSymbols.filter { customizer.isClassLikeSymbol(it.symbol.kind) }
++    }
++    else emptyList()
++    val classMembers = if (implementationAllowed && typeHierarchyAllowed) {
++      allSymbols.filter {
++        val parent = it.parent
++        parent != null && parent.kind != SymbolKind.Interface &&
++        customizer.isClassLikeSymbol(parent.kind) && customizer.isMethodLikeSymbol(it.symbol.kind)
++      }
++    }
++    else emptyList()
++    return SymbolScope(interfaceMembers, containers, classMembers)
++  }
++
++  private suspend fun computeMarkers(
++    lspDocument: LspDocument,
++    scope: SymbolScope,
++  ): List<Pair<Range, LspInheritanceMarker>> {
++    val semaphore = Semaphore(MAX_PARALLEL_REQUESTS)
++    return coroutineScope {
++      val work = ArrayList<Deferred<List<Pair<Range, LspInheritanceMarker>>>>()
++
++      for ((symbol, parent) in scope.interfaceMembers) {
++        work.add(async { listOfNotNull(computeMethodMarker(lspDocument, symbol, parent?.kind, semaphore)) })
++      }
++
++      val classMembersByContainer = scope.classMembers.groupBy { it.parent }
++      for ((containerSymbol, _) in scope.containers) {
++        work.add(async {
++          val classMarker = semaphore.withPermit { computeSafely { computeClassDownMarker(lspDocument, containerSymbol) } }
++                            ?: return@async emptyList()
++          val result = ArrayList<Pair<Range, LspInheritanceMarker>>()
++          result.add(classMarker)
++          // The container has subtypes, so its methods can have overriders.
++          val members = classMembersByContainer[containerSymbol].orEmpty()
++          coroutineScope {
++            members.map { (symbol, parent) ->
++              async { computeMethodMarker(lspDocument, symbol, parent?.kind, semaphore) }
++            }.awaitAll().filterNotNull().forEach(result::add)
++          }
++          result
++        })
++      }
++
++      work.awaitAll().flatten()
++    }
++  }
++
++  private suspend fun computeMethodMarker(
++    lspDocument: LspDocument,
++    symbol: DocumentSymbol,
++    parentKind: SymbolKind?,
++    semaphore: Semaphore,
++  ): Pair<Range, LspInheritanceMarker>? = semaphore.withPermit {
++    computeSafely { computeMethodDownMarker(lspDocument, symbol, parentKind) }
++  }
++
++  /**
++   * Isolates one marker computation, so one failure does not cancel the sibling computations.
++   */
++  private suspend fun <T> computeSafely(compute: suspend () -> T?): T? =
++    try {
++      compute()
++    }
++    catch (e: CancellationException) {
++      throw e
++    }
++    catch (e: Exception) {
++      thisLogger().warn("LSP inheritance marker computation failed", e)
++      null
++    }
++
++  private suspend fun computeMethodDownMarker(
++    lspDocument: LspDocument,
++    symbol: DocumentSymbol,
++    parentKind: SymbolKind?,
++  ): Pair<Range, LspInheritanceMarker>? {
++    val targets = lspClient.requestImplementationTargets(lspDocument, symbol.selectionRange.start) ?: return null
++    val kind = if (parentKind == SymbolKind.Interface) LspInheritanceMarkerKind.IMPLEMENTED_METHOD
++               else LspInheritanceMarkerKind.OVERRIDDEN_METHOD
++    return createMarker(lspDocument, symbol, kind, targets)
++  }
++
++  private suspend fun computeClassDownMarker(lspDocument: LspDocument, symbol: DocumentSymbol): Pair<Range, LspInheritanceMarker>? {
++    val targets = lspClient.requestSubtypeTargets(lspDocument, symbol.selectionRange.start) ?: return null
++    val kind = if (symbol.kind == SymbolKind.Interface) LspInheritanceMarkerKind.IMPLEMENTED_CLASS
++               else LspInheritanceMarkerKind.SUBCLASSED_CLASS
++    return createMarker(lspDocument, symbol, kind, targets)
++  }
++
++  private fun createMarker(
++    lspDocument: LspDocument,
++    symbol: DocumentSymbol,
++    kind: LspInheritanceMarkerKind,
++    targets: List<Location>,
++  ): Pair<Range, LspInheritanceMarker>? {
++    val hostAnchorRange = lspDocument.toHostRange(symbol.selectionRange)
++    val hostTargets = lspClient.mapTargetsToHost(lspDocument, hostAnchorRange.start, targets)
++    if (hostTargets.isEmpty()) return null
++    return hostAnchorRange to LspInheritanceMarker(kind, symbol.name, symbol.kind, hostTargets)
++  }
++
++  private fun logCapSkip(file: VirtualFile, symbolCount: Int) {
++    val firstTime = synchronized(capLoggedFiles) { capLoggedFiles.add(file) }
++    if (firstTime) {
++      thisLogger().info("Skipped the LSP inheritance markers for ${file.name}: " +
++                        "$symbolCount symbols exceed the dart.lsp.inheritance.markers.max.symbols limit")
++    }
++  }
++
++  override suspend fun onResponseReceived(file: VirtualFile) {
++    LspFeaturesRefreshing.restartDaemonForFile(lspClient.project, file)
++  }
++
++  override fun clearAdditionalCache() {
++    synchronized(capLoggedFiles) { capLoggedFiles.clear() }
++  }
++
++  override fun clearAdditionalCache(file: VirtualFile) {
++    synchronized(capLoggedFiles) { capLoggedFiles.remove(file) }
++  }
++
++  private data class SymbolWithParent(val symbol: DocumentSymbol, val parent: DocumentSymbol?)
++
++  private class SymbolScope(
++    val interfaceMembers: List<SymbolWithParent>,
++    val containers: List<SymbolWithParent>,
++    val classMembers: List<SymbolWithParent>,
++  )
++
++  private fun flattenWithParent(symbols: List<DocumentSymbol>): List<SymbolWithParent> {
++    val result = ArrayList<SymbolWithParent>()
++    fun visit(symbol: DocumentSymbol, parent: DocumentSymbol?) {
++      result.add(SymbolWithParent(symbol, parent))
++      symbol.children?.forEach { visit(it, symbol) }
++    }
++    symbols.forEach { visit(it, null) }
++    return result
++  }
++
++  companion object {
++    private const val MAX_PARALLEL_REQUESTS = 4
++  }
++}
+diff --git a/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceMarkersRequests.kt b/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceMarkersRequests.kt
+new file mode 100644
+index 0000000..baae9a5
+--- /dev/null
++++ b/src/com/intellij/platform/dartlsp/impl/features/lineMarkers/LspInheritanceMarkersRequests.kt
+@@ -0,0 +1,52 @@
++// Copyright 2000-2026 JetBrains s.r.o. and contributors. Use of this source code is governed by the Apache 2.0 license.
++package com.intellij.platform.dartlsp.impl.features.lineMarkers
++
++import com.intellij.platform.dartlsp.impl.LspServerImpl
++import com.intellij.platform.dartlsp.impl.LspDocument
++import com.intellij.platform.dartlsp.impl.features.documentSymbol.containsPosition
++import com.intellij.platform.dartlsp.impl.mapLocation
++import org.eclipse.lsp4j.ImplementationParams
++import org.eclipse.lsp4j.Location
++import org.eclipse.lsp4j.Position
++import org.eclipse.lsp4j.TypeHierarchyPrepareParams
++import org.eclipse.lsp4j.TypeHierarchySubtypesParams
++
++/**
++ * Sends `textDocument/implementation` and returns the raw targets, or `null` when the request failed.
++ */
++internal suspend fun LspServerImpl.requestImplementationTargets(lspDocument: LspDocument, position: Position): List<Location>? {
++  val params = ImplementationParams(lspDocument.id, position)
++  val response = sendRequest { it.textDocumentService.implementation(params) } ?: return null
++  return response.map(
++    { locations -> locations.map { Location(it.uri, it.range) } },
++    { links -> links.map { Location(it.targetUri, it.targetSelectionRange ?: it.targetRange) } },
++  )
++}
++
++/**
++ * Sends `textDocument/prepareTypeHierarchy` and `typeHierarchy/subtypes`, and returns the raw targets,
++ * or `null` when a request failed or the position has no hierarchy item.
++ */
++internal suspend fun LspServerImpl.requestSubtypeTargets(lspDocument: LspDocument, position: Position): List<Location>? {
++  val prepareParams = TypeHierarchyPrepareParams(lspDocument.id, position)
++  val items = sendRequest { it.textDocumentService.prepareTypeHierarchy(prepareParams) } ?: return null
++  val item = items.firstOrNull() ?: return null
++  val subtypes = sendRequest { it.textDocumentService.typeHierarchySubtypes(TypeHierarchySubtypesParams(item)) } ?: return null
++  return subtypes.map { Location(it.uri, it.selectionRange ?: it.range) }
++}
++
++/**
++ * Maps the targets to the host file coordinates, and drops the queried symbol itself.
++ * Some servers include the queried symbol in the `textDocument/implementation` results.
++ * A self reference is a same-file target whose range covers the anchor position.
++ * The range check also catches a server that reports the full declaration range.
++ */
++internal fun LspServerImpl.mapTargetsToHost(
++  sourceDocument: LspDocument,
++  hostAnchorStart: Position,
++  targets: List<Location>,
++): List<Location> =
++  targets
++    .map { documentMapping.findDocumentByUrl(it.uri)?.mapLocation(it) ?: it }
++    .filterNot { it.uri == sourceDocument.fileUri && containsPosition(it.range, hostAnchorStart) }
++    .distinct()

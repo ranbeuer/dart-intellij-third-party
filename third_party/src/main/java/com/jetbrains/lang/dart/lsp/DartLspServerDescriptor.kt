@@ -37,6 +37,7 @@ import com.intellij.platform.dartlsp.api.Lsp4jServer
 import com.intellij.platform.dartlsp.api.LspCommunicationChannel
 import com.intellij.platform.dartlsp.api.LspServer
 import com.intellij.platform.dartlsp.api.LspServerListener
+import com.intellij.platform.dartlsp.api.LspServerManager
 import com.intellij.platform.dartlsp.api.LspServerNotificationsHandler
 import com.intellij.platform.dartlsp.api.ProjectWideLspServerDescriptor
 import com.jetbrains.lang.dart.analyzer.DartLocalFileInfo
@@ -79,6 +80,9 @@ import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationDisa
 import com.intellij.platform.dartlsp.api.customization.LspGoToImplementationSupport
 import com.intellij.platform.dartlsp.api.customization.LspGoToTypeDefinitionSupport
 import com.intellij.platform.dartlsp.api.customization.LspHoverSupport
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersCustomizer
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersDisabled
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
 import com.intellij.platform.dartlsp.api.customization.LspInlayHintCustomizer
 import com.intellij.platform.dartlsp.api.customization.LspInlayHintDisabled
 import com.intellij.platform.dartlsp.api.customization.LspIntentionAction
@@ -95,6 +99,7 @@ import com.intellij.platform.dartlsp.api.customization.LspSemanticTokensSupport
 import com.intellij.platform.dartlsp.api.customization.LspSignatureHelpSupport
 import com.intellij.platform.dartlsp.api.customization.LspTypeHierarchySupport
 import com.intellij.platform.dartlsp.api.customization.LspWorkspaceSymbolDisabled
+import com.intellij.platform.dartlsp.impl.connector.Lsp4jServerWrapperCreator
 import com.intellij.psi.PsiFile
 import com.intellij.util.execution.ParametersListUtil
 import com.intellij.util.io.URLUtil
@@ -145,14 +150,29 @@ import javax.swing.Icon
  *    `startProcess = false` tells the platform that the server is already running internally, so it only needs to connect.
  * 3. The LSP feature customizations (e.g. enabling/disabling hover support dynamically based on settings).
  */
-class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor(project, "Dart (Bridge)") {
+class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor(project, "Dart (Bridge)"), Lsp4jServerWrapperCreator {
 
     override val lsp4jServerClass: Class<out Lsp4jServer> = DartLanguageServer::class.java
+
+    @Volatile private var subtypeTargets: DartSubtypeTargets? = null
+
+    override fun wrapLsp4jServer(lsp4jServer: Lsp4jServer): Lsp4jServer {
+        val targets = DartSubtypeTargets(project, owner = {
+            LspServerManager.getInstance(project).getServersForProvider(DartLspServerSupportProvider::class.java)
+                .singleOrNull { it.descriptor === this }
+        })
+        subtypeTargets = targets
+        return targets.wrap(lsp4jServer as DartLanguageServer)
+    }
 
     override fun createLsp4jClient(handler: LspServerNotificationsHandler): Lsp4jClient =
         DartLsp4jClient(project, handler)
 
     override val lspServerListener: LspServerListener = object : LspServerListener {
+        override fun serverStopped(shutdownNormally: Boolean) {
+            subtypeTargets?.serverStopped()
+        }
+
         override fun serverInitialized(params: InitializeResult) {
             // If the Dart Tooling Daemon (DTD) started before the LSP server (or if the LSP server was
             // restarted), connect the newly initialized LSP server to the running DTD instance.
@@ -337,6 +357,12 @@ class DartLspServerDescriptor(project: Project) : ProjectWideLspServerDescriptor
                 override fun shouldAskServerForDocumentHighlights(psiFile: PsiFile): Boolean = true
             }
         override val signatureHelpCustomizer = LspSignatureHelpSupport()
+        override val inheritanceMarkersCustomizer: LspInheritanceMarkersCustomizer
+            get() = if (DartConfigurable.isExperimentalLspFeaturesEnabled(project)) {
+                DartInheritanceMarkersSupport
+            } else {
+                LspInheritanceMarkersDisabled
+            }
         override val documentSymbolCustomizer: LspDocumentSymbolCustomizer
             get() = if (DartConfigurable.isExperimentalLspFeaturesEnabled(project)) {
                 LspDocumentSymbolSupport()
@@ -712,4 +738,9 @@ open class DartLsp4jClient @JvmOverloads constructor(
         private val LOG = PluginLogger.createLogger(DartLsp4jClient::class.java)
         private const val NOTIFICATION_GROUP_ID = "Dart Analysis Server"
     }
+}
+
+private object DartInheritanceMarkersSupport : LspInheritanceMarkersSupport() {
+    override fun shouldAskServerForMarkers(file: VirtualFile): Boolean =
+        file.isInLocalFileSystem && file.fileType == DartFileType.INSTANCE
 }

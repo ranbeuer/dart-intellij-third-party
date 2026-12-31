@@ -31,11 +31,13 @@ import com.intellij.platform.dartlsp.api.LspServerState.Running
 import com.intellij.platform.dartlsp.api.LspServerState.ShutdownNormally
 import com.intellij.platform.dartlsp.api.LspServerState.ShutdownUnexpectedly
 import com.intellij.platform.dartlsp.api.LspServerSupportProvider
+import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
 import com.intellij.platform.dartlsp.impl.connector.Lsp4jServerConnector
 import com.intellij.platform.dartlsp.impl.connector.Lsp4jServerConnectorSocket
 import com.intellij.platform.dartlsp.impl.connector.Lsp4jServerConnectorStdio
 import com.intellij.platform.dartlsp.impl.connector.LspInitializationException
 import com.intellij.platform.dartlsp.impl.documentSync.LspDocumentSyncManager
+import com.intellij.platform.dartlsp.impl.features.LspFeaturesRefreshing
 import com.intellij.platform.dartlsp.impl.features.highlighting.DiagnosticAndQuickFixes
 import com.intellij.platform.dartlsp.impl.features.highlighting.LspDocumentLink
 import com.intellij.platform.dartlsp.impl.features.highlighting.LspHighlightingApplier
@@ -101,7 +103,7 @@ class LspServerImpl internal constructor(
   internal val documentSyncManager = LspDocumentSyncManager(this)
   internal val watchedFiles = LspWatchedFiles(this)
   private val unsupportedFilePaths: MutableSet<String> = Collections.synchronizedSet(HashSet())
-  private val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)
+  internal val highlightingCacheRegistry = LspHighlightingCacheRegistry(this)
 
   private lateinit var lsp4jServerConnector: Lsp4jServerConnector
   private val connectorLock = Any()
@@ -212,6 +214,11 @@ class LspServerImpl internal constructor(
 
   internal fun diagnosticsReceived(params: PublishDiagnosticsParams) {
     highlightingCacheRegistry.publishDiagnosticsCache.diagnosticsReceived(params)
+  }
+
+  internal fun fileClosed(file: VirtualFile) {
+    highlightingCacheRegistry.fileClosed(file)
+    eventBroadcaster.fileClosed(this, file)
   }
 
   internal fun fileEdited(file: VirtualFile, e: DocumentEvent) {
@@ -336,8 +343,12 @@ class LspServerImpl internal constructor(
       // Dart patch (IJPL-265559): skip UI refreshes when stopping for a disposed project;
       // matches upstream LspClientImpl.ensureServerStopped and can be dropped on the next sync.
       if (!project.isDisposed) {
+        val inheritanceMarkersEnabled = descriptor.lspCustomization.inheritanceMarkersCustomizer is LspInheritanceMarkersSupport
         forEachOpenedFile { file ->
           LspHighlightingApplier.getInstance(project).scheduleHighlightingRefresh(file)
+          if (inheritanceMarkersEnabled) {
+            LspFeaturesRefreshing.restartDaemonForFile(project, file)
+          }
         }
       }
       documentSyncManager.clearOpenedFiles()

@@ -20,6 +20,7 @@ import com.intellij.openapi.util.NlsSafe
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.dartlsp.api.LspBundle
 import com.intellij.platform.dartlsp.api.LspServerNotificationsHandler
+import com.intellij.platform.dartlsp.impl.features.LspFeaturesRefreshing
 import com.intellij.platform.dartlsp.impl.util.LspWorkspaceEditApplier
 import com.intellij.platform.dartlsp.util.getOffsetInDocument
 import com.intellij.platform.ide.progress.withBackgroundProgress
@@ -143,6 +144,12 @@ internal class LspServerNotificationsHandlerImpl(private val lspServer: LspServe
       it == LspDynamicCapabilities.codeLens.first
     }
 
+    val needsInheritanceMarkersRefresh = registeredCapabilities.any {
+      it == LspDynamicCapabilities.documentSymbol.first ||
+      it == LspDynamicCapabilities.prepareTypeHierarchy.first ||
+      it == LspDynamicCapabilities.implementation.first
+    }
+
     if (needsInlayHintRefresh) {
       // Also calls `DaemonCodeAnalyzer.restart` internally
       LspServerManagerImpl.refreshInlayHints(lspServer.project)
@@ -150,6 +157,13 @@ internal class LspServerNotificationsHandlerImpl(private val lspServer: LspServe
 
     if (needsCodeLensesRefresh) {
       LspServerManagerImpl.refreshCodeLenses(lspServer.project)
+    }
+
+    if (needsInheritanceMarkersRefresh) {
+      lspServer.forEachOpenedFile {
+        lspServer.highlightingCacheRegistry.inheritanceMarkersCache.forceFullRepull(it)
+        LspFeaturesRefreshing.restartDaemonForFile(lspServer.project, it)
+      }
     }
 
     if (needsFoldingUpdate) {
