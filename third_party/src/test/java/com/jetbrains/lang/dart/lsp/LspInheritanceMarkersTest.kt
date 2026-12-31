@@ -19,8 +19,8 @@ import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersDisa
 import com.intellij.platform.dartlsp.api.customization.LspInheritanceMarkersSupport
 import com.intellij.platform.dartlsp.impl.LspCoroutineScopeService
 import com.intellij.platform.dartlsp.impl.LspServerImpl
-import com.intellij.platform.dartlsp.impl.connector.Lsp4jServerConnectorSocket
 import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.testFramework.RunAll
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import kotlinx.coroutines.future.future
 import org.eclipse.lsp4j.DocumentSymbol
@@ -35,18 +35,32 @@ import org.eclipse.lsp4j.SymbolKind
 import org.eclipse.lsp4j.Unregistration
 import org.eclipse.lsp4j.UnregistrationParams
 import org.eclipse.lsp4j.jsonrpc.Endpoint
+import org.eclipse.lsp4j.jsonrpc.Launcher
+import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
 import org.eclipse.lsp4j.jsonrpc.messages.Either
+import org.eclipse.lsp4j.jsonrpc.messages.ResponseError
+import org.eclipse.lsp4j.jsonrpc.messages.ResponseErrorCode
 import org.eclipse.lsp4j.jsonrpc.services.ServiceEndpoints
+import org.eclipse.lsp4j.services.LanguageClient
 import org.eclipse.lsp4j.services.LanguageServer
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 
 class LspInheritanceMarkersTest : BasePlatformTestCase() {
     private val range = Range(Position(0, 0), Position(0, 1))
+    private val lifecycle = CopyOnWriteArrayList<String>()
     private val calls = CopyOnWriteArrayList<String>()
     private val implementations = CopyOnWriteArrayList<CompletableFuture<Any>>()
     private val target = Location("file:///target.dart", range)
+    private val executor = Executors.newSingleThreadExecutor()
     private lateinit var root: DocumentSymbol
+    private lateinit var accepted: CompletableFuture<Socket>
+    private lateinit var listening: Future<Void>
     private lateinit var server: LspServerImpl
     private lateinit var file: VirtualFile
 
@@ -58,33 +72,9 @@ class LspInheritanceMarkersTest : BasePlatformTestCase() {
         dynamic: Boolean = false,
     ) {
         file = myFixture.configureByText("a.txt", "abc").virtualFile
-        val descriptor = object : LspServerDescriptor(project, "Markers") {
-            override val lspCommunicationChannel = LspCommunicationChannel.Socket(0, startProcess = false)
-            override val lspCustomization = object : LspCustomization() {
-                override val inheritanceMarkersCustomizer = LspInheritanceMarkersSupport()
-            }
-            override fun isSupportedFile(file: VirtualFile) = true
-            override fun getFileUri(file: VirtualFile) = file.url
-        }
-        server = LspServerImpl(DartLspServerSupportProvider::class.java, descriptor, object : LspServerManagerListener {})
         root = DocumentSymbol("A", container, range, range).apply {
             children = members(memberCount)
         }
-        val endpoint = object : Endpoint {
-            override fun notify(method: String, parameter: Any?) { calls.add(method) }
-            override fun request(method: String, parameter: Any?): CompletableFuture<Any> {
-                calls.add(method)
-                return when (method) {
-                    "textDocument/documentSymbol" -> CompletableFuture.completedFuture(listOf(Either.forRight<Any, DocumentSymbol>(root)))
-                    "textDocument/implementation" -> CompletableFuture<Any>().also { implementations.add(it) }
-                    "textDocument/prepareTypeHierarchy" -> CompletableFuture.completedFuture(emptyList<Any>())
-                    else -> error("Unexpected request $method")
-                }
-            }
-        }
-        // The snapshot has no in-process connector; inject the test endpoint instead of opening a socket.
-        val connector = Lsp4jServerConnectorSocket(server)
-        connector.lsp4jServer = ServiceEndpoints.toServiceObject(endpoint, LanguageServer::class.java)
         val capabilities = ServerCapabilities().apply {
             if (!dynamic) {
                 setDocumentSymbolProvider(true)
@@ -92,9 +82,23 @@ class LspInheritanceMarkersTest : BasePlatformTestCase() {
             }
             setTypeHierarchyProvider(true)
         }
-        for ((field, value) in mapOf("lsp4jServerConnector" to connector, "initializeResult" to InitializeResult(capabilities), "state" to LspServerState.Running)) {
-            LspServerImpl::class.java.getDeclaredField(field).apply { isAccessible = true }.set(server, value)
+        val endpoint = object : Endpoint {
+            override fun notify(method: String, parameter: Any?) {
+                if (method == "initialized" || method == "exit") lifecycle.add(method) else calls.add(method)
+            }
+            override fun request(method: String, parameter: Any?): CompletableFuture<Any> {
+                if (method == "initialize" || method == "shutdown") lifecycle.add(method) else calls.add(method)
+                return when (method) {
+                    "initialize" -> CompletableFuture.completedFuture(InitializeResult(capabilities))
+                    "shutdown" -> CompletableFuture.completedFuture(null)
+                    "textDocument/documentSymbol" -> CompletableFuture.completedFuture(listOf(Either.forRight<Any, DocumentSymbol>(root)))
+                    "textDocument/implementation" -> CompletableFuture<Any>().also { implementations.add(it) }
+                    "textDocument/prepareTypeHierarchy" -> CompletableFuture.completedFuture(emptyList<Any>())
+                    else -> error("Unexpected request $method")
+                }
+            }
         }
+        connect(endpoint)
         if (dynamic) {
             server.serverNotificationsHandler.registerCapability(RegistrationParams(listOf(
                 Registration("impl", "textDocument/implementation", JsonObject()),
@@ -103,19 +107,59 @@ class LspInheritanceMarkersTest : BasePlatformTestCase() {
         }
         WriteAction.run<RuntimeException> { server.documentSyncManager.open(file) }
         waitFor { "textDocument/documentSymbol" in calls }
+        assertEquals(listOf("initialize", "initialized"), lifecycle.toList())
         assertEquals("textDocument/didOpen", calls.first())
     }
 
-    override fun tearDown() {
-        try {
-            if (::server.isInitialized) {
-                server.highlightingCacheRegistry.clearCache()
-                server.requestExecutor.shutdownNow()
+    private fun connect(endpoint: Endpoint) {
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { listener ->
+            val descriptor = object : LspServerDescriptor(project, "Markers") {
+                override val lspCommunicationChannel = LspCommunicationChannel.Socket(listener.localPort, startProcess = false)
+                override val lspCustomization = object : LspCustomization() {
+                    override val inheritanceMarkersCustomizer = LspInheritanceMarkersSupport()
+                }
+                override fun isSupportedFile(file: VirtualFile) = file == this@LspInheritanceMarkersTest.file
+                override fun getFileUri(file: VirtualFile) = file.url
+                override fun findFileByUri(fileUri: String) = file.takeIf { it.url == fileUri }
             }
-        } finally {
-            super.tearDown()
+            server = LspServerImpl(DartLspServerSupportProvider::class.java, descriptor, object : LspServerManagerListener {})
+            server.start()
+            accepted = CompletableFuture.supplyAsync({ listener.accept() }, executor)
+            waitFor { accepted.isDone }
         }
+        val connection = accepted.join()
+        val launcher = Launcher.Builder<LanguageClient>()
+            .setLocalService(ServiceEndpoints.toServiceObject(endpoint, LanguageServer::class.java))
+            .setRemoteInterface(LanguageClient::class.java)
+            .setInput(connection.getInputStream())
+            .setOutput(connection.getOutputStream())
+            .setExecutorService(executor)
+            .create()
+        listening = launcher.startListening()
+        waitFor { server.state == LspServerState.Running && "initialized" in lifecycle }
     }
+
+    override fun tearDown() = RunAll(
+        { if (::server.isInitialized) server.ensureServerStopped(explicitStop = true) {} },
+        {
+            if (::listening.isInitialized) {
+                waitFor { listening.isDone }
+                listening.get()
+                assertEquals(listOf("initialize", "initialized", "shutdown", "exit"), lifecycle.toList())
+            }
+        },
+        {
+            if (::accepted.isInitialized) {
+                waitFor { accepted.isDone }
+                accepted.join().close()
+            }
+        },
+        {
+            executor.shutdownNow()
+            waitFor { executor.isTerminated }
+        },
+        { super.tearDown() },
+    ).run()
 
     private fun markers(): List<LspInheritanceMarker> {
         val result = LspCoroutineScopeService.getInstance(project).cs.future {
@@ -169,7 +213,8 @@ class LspInheritanceMarkersTest : BasePlatformTestCase() {
         open(2)
         val stamp = myFixture.editor.document.modificationStamp
         waitFor { implementations.size == 2 }
-        implementations.first().completeExceptionally(IllegalStateException("Transient implementation failure"))
+        val error = ResponseError(ResponseErrorCode.InternalError, "Transient implementation failure", null)
+        implementations.first().completeExceptionally(ResponseErrorException(error))
         answer(1, target)
         waitFor { markers().singleOrNull()?.targets == listOf(target) }
         WriteAction.run<RuntimeException> {
